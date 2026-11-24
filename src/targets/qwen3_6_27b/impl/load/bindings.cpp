@@ -951,10 +951,6 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     if (quasar && (tp != 2 && tp != 4 && pp != 2)) {
         throw std::invalid_argument("QUASAR requires TP2, text-only TP4 or text-only PP2 (DFlash is TP2 only)");
     }
-    if (tp == 4 && features.vision && features.vision_device == VisionDevice::Cpu) {
-        throw std::invalid_argument("qwen3_6_27b: TP4 Vision requires a GPU-resident tower "
-                                    "(--vision-device cpu is not admitted on TP4)");
-    }
     if (features.volta_fast_decode && (!quasar || (tp != 2 && tp != 4) || pp != 1 ||
                                        features.dflash())) {
         throw std::invalid_argument("volta_fast_decode requires QUASAR SM70 TP2/TP4 None/MTP "

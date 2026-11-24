@@ -778,15 +778,6 @@ std::uint32_t validate_target_options(DeviceContext& device, const EngineOptions
     if (options.tp != 1 && options.tp != 2 && options.tp != 4) {
         throw std::invalid_argument("tensor-parallel width must be 1, 2 or 4");
     }
-    if (options.tp > 1) {
-        // MTP and DFlash2 have explicit split schedules. Vision encodes on the primary rank and
-        // replicates the composed residual to the peers (see TextContext::prefill_impl_tp2); the
-        // TP4 route carries a GPU-resident tower. The CPU tower is not admitted on TP4.
-        if (options.tp == 4 && options.enable_vision && options.vision_device == VisionDevice::Cpu) {
-            throw std::invalid_argument("--tp 4 Vision requires a GPU-resident tower "
-                                        "(--vision-device cpu is not admitted on TP4)");
-        }
-    }
     if (options.tp == 4 && options.speculative.backend == SpeculativeBackend::DFlash) {
         throw std::invalid_argument("--tp 4 does not support DFlash");
     }

@@ -58,12 +58,10 @@ void require_supported_tp_features(const EngineOptions& options) {
     // verify round records and folds per device. DFlash has a separate split-aware proposal path;
     // its rank-0-only selector gather is deliberately not a full bidirectional all-gather.
     // Vision encodes on the primary rank and replicates the composed residual to the peers
-    // (see TextContext::prefill_impl_tp2). The TP4 route carries a GPU-resident tower; the CPU
-    // tower (--vision-device cpu) is not admitted on TP4.
-    if (options.tp == 4 && options.enable_vision && options.vision_device == VisionDevice::Cpu) {
-        throw std::invalid_argument("--tp 4 Vision requires a GPU-resident tower "
-                                    "(--vision-device cpu is not admitted on TP4)");
-    }
+    // (see TextContext::prefill_impl_tp2). The TP4 route carries a GPU-resident tower and, since
+    // the CPU-tower admission change, also a CPU-resident tower (--vision-device cpu): the packed
+    // tower decodes to a single host FP32 copy held only by rank 0, encoding runs in the submit
+    // thread, and the composed residual is replicated to ranks 1-3 by the shared text-side path.
     if (options.tp == 4 && options.speculative.backend == SpeculativeBackend::DFlash) {
         throw std::invalid_argument("--tp 4 supports Text/MTP, not DFlash");
     }

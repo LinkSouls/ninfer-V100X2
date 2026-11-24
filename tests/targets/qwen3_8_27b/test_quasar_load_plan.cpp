@@ -137,16 +137,40 @@ void verify(const char* path) {
                     "QUASAR DFlash projections lost their W8 format");
         }
     }
-    for (int mode = 0; mode < 2; ++mode) {
+    // TP4 DFlash is still rejected (TP4 is Text/MTP only).
+    {
         Binder binder(reader, 4);
         bool rejected = false;
         try {
             (void)bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
-                {.vision = mode == 0, .volta_fast_decode = false,
-                 .speculative = mode == 1 ? ninfer::SpeculativeBackend::DFlash
-                                          : ninfer::SpeculativeBackend::Mtp}, 4);
+                {.speculative = ninfer::SpeculativeBackend::DFlash}, 4);
         } catch (const std::invalid_argument&) { rejected = true; }
-        require(rejected, "unsupported TP4 Vision/DFlash combination admitted");
+        require(rejected, "TP4 DFlash combination was not rejected");
+    }
+    // TP4 Vision is admitted for BOTH a GPU-resident tower and a CPU-resident tower
+    // (the CPU-tower admission change). The tower resides only on the selected encoder
+    // device: GPU tower on the primary device (rank 0), CPU tower as a single host FP32
+    // copy materialized only on rank 0 (ranks 1-3 hold no vision bytes).
+    for (const auto device : {ninfer::VisionDevice::Gpu, ninfer::VisionDevice::Cpu}) {
+    for (const auto backend : {ninfer::SpeculativeBackend::None, ninfer::SpeculativeBackend::Mtp}) {
+        Binder binder(reader, 4);
+        const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
+            {.vision = true, .vision_device = device, .speculative = backend}, 4);
+        int gpu_vision_objects = 0;
+        int host_vision_objects = 0;
+        for (const auto& placement : plan.materialization.host_objects) {
+            host_vision_objects += object_name(binder.descriptor(placement.object)).starts_with("vision/");
+        }
+        for (const auto& placement : plan.materialization.device_objects) {
+            if (object_name(binder.descriptor(placement.object)).starts_with("vision/")) {
+                require(placement.device == 0, "TP4 Vision must live only on the primary device");
+                ++gpu_vision_objects;
+            }
+        }
+        require((device == ninfer::VisionDevice::Gpu ? gpu_vision_objects > 0 && host_vision_objects == 0
+                                                    : gpu_vision_objects == 0 && host_vision_objects > 0),
+                "TP4 Vision weights must reside only on the selected encoder device");
+    }
     }
     {
         Binder binder(reader, 4);
@@ -204,7 +228,7 @@ int main() {
     try {
         verify(path);
         std::cout << "OK QUASAR exact packed ranges, 256 scale pairs, TP2/TP4 None/MTP placement, TP2 DFlash "
-                     "zero Text GPU Vision objects, TP2 Vision placement and experimental admission\n";
+                     "zero Text GPU Vision objects, TP2/TP4 Vision (GPU+CPU tower) placement and experimental admission\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

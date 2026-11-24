@@ -45,7 +45,8 @@ template's default. An artifact whose template does not expose effort rejects th
 or native FP8 Text/MTP route on SM70. Four-card model/state and occupied-context results are
 recorded in [`tp4.md`](tp4.md); native FP8 TP4 qualification and the measured occupancy
 and capacity controls are complete.
-The native `qwen3.8-27b/fp8` identity requires TP4. TP4 excludes Vision and DFlash.
+The native `qwen3.8-27b/fp8` identity requires TP4 and excludes Vision and DFlash; TP4 Vision
+(GPU- or CPU-resident tower) is admitted only for the QUASAR and official NVFP4 identities.
 SM70 TP4 admits the default-off long-attention profile and, for QUASAR, fast decode.
 Existing TP2 qualification and results remain separate.
 
@@ -369,14 +370,16 @@ CPU work; the ordinary Engine default queue timeout begins after encoding. Reque
 freed after their GPU consumers finish. A Program-local immutable embedding cache retains at most 128 MiB in FIFO order, keyed by media digest, modality and grid;
 repeated images do not rerun the CPU tower. This cache is separate from the text KV history budget. Large media still consumes host scratch
 space in addition to resident tower weights. CPU placement does not enable Vision on unsupported
-artifacts, TP4, PP2, DFlash or sparse RAM-KV.
+artifacts, PP2, DFlash or sparse RAM-KV; it is admitted on QUASAR and official NVFP4 TP4 (one
+host FP32 copy held by rank 0), pending four-card qualification.
 For serving large CPU media, increase `--pending-timeout-ms` (for example `600000`); the server
 default of 30 seconds still covers preparation and can expire during CPU encoding. GUI/TUI select
 600000 ms when CPU Vision is enabled. The deadline is finite and can still reject oversized work.
 
 `--volta-long-attention` can be combined with GPU or CPU Vision on SM70 27B TP2/PP1, complete
 INT8 group-64 KV, None/MTP and experimental concurrency 1–8. It remains default-off and changes
-floating-point association. `--volta-fast-decode` remains incompatible with Vision.
+floating-point association. `--volta-fast-decode` is combinable with Vision (admitting the
+fast_decode × CPU-tower × TP4 intersection, pending four-card qualification) and excludes DFlash/PP2.
 
 ## Process hardening
 

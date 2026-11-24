@@ -17,7 +17,7 @@ admission and state check, not a performance measurement; no tok/s is claimed he
 | TP4 + Vision | `--tp 4 --devices 0,1,2,3 --vision` | startup OK (load + 3051-node graph capture + KV/GDN state) |
 | TP4 + Vision + fast decode | `--tp 4 --vision --volta-fast-decode` | startup OK |
 | TP4 + Vision + MTP4 | `--tp 4 --vision --spec mtp --draft-tokens 4` | startup OK |
-| TP4 + CPU tower (negative) | `--tp 4 --vision --vision-device cpu` | rejected at startup: `--tp 4 Vision requires a GPU-resident tower (--vision-device cpu is not admitted on TP4)` |
+| TP4 + CPU tower | `--tp 4 --vision --vision-device cpu` | **admitted** since the CPU-tower admission change (2026-11-25); the tower materializes as one host FP32 copy on rank 0 — pending four-card whole-model qualification (see the section below) |
 | TP4 + DFlash (negative, inherited) | `--tp 4 --spec dflash --draft-tokens 4` | rejected: `--tp 4 supports Text/MTP, not DFlash` |
 | TP4 + long attention + Vision (negative, inherited) | `--tp 4 --vision --volta-long-attention` | rejected: `Volta long attention requires SM70 27B TP2/TP4 Text/None/MTP (Vision on TP2 only) ...` |
 
@@ -31,7 +31,9 @@ Separate evidence layers, kept distinct:
   (change vs. pre-change, token-for-token), and TP2 `--vision --volta-fast-decode` startup
   admission with the PP2/long-attention/DFlash negative boundaries held.
 - **Four-card (this section)**: the three TP4 Vision cells boot, capture graphs and allocate
-  state; the CPU-tower negative boundary rejects with the cell-naming message.
+  state; the DFlash and long-attention×Vision negative boundaries reject with the cell-naming
+  messages. The CPU-tower cell is admitted locally (T0/T2) and awaits its own four-card whole-model
+  qualification, recorded in the next section.
 
 Image end-to-end: a whole-image request returns HTTP 200 with a coherent caption
 (`prompt_tokens` includes the visual tokens, request log records `request_done`). This host's
@@ -72,6 +74,53 @@ proportional decode-compensation scheduler, which drains early-ready requests du
 `mtp-batch-probe-criterion` change to assert multi-row decode batch formation
 (`decode_row_rounds > decode_rounds`), the property the scheduler actually guarantees.
 
+## QUASAR TP4 Vision (CPU tower): admitted, pending four-card qualification (2026-11-25)
+
+The `tp4-cpu-vision-tower` change symmetrically opens the CPU-resident tower cell to TP4, matching
+the TP2 deployment semantics that already qualified it. Three load-time rejections were removed
+(`src/runtime/engine/engine.cpp` `require_supported_tp_features`, the `qwen3_6` family layout
+validation in `layouts_impl.h`, and the 27B `bind_artifact` gate in `bindings.cpp`); the
+`--tp 4` × `--vision-device cpu` combination is now admitted for the QUASAR NVFP4 and official
+NVFP4 TP4 Vision identities (native FP8 stays text-only and is unaffected), including the
+`--volta-fast-decode` × CPU-tower × TP4 intersection (the fast profile does not change the tower
+numerics, so the vision embedding is produced by the same tower weights and encoding path as with
+fast-decode off). The tower materializes as a **single host FP32 copy** held only by rank 0's
+Program view (ranks 1–3 hold no vision bytes); encoding runs on the submitting thread and only the
+final BF16 embedding uploads to rank 0, where the fused residual is replicated to ranks 1–3 by the
+shared text-side path.
+
+Evidence layers recorded so far (this cell is **admitted, pending four-card whole-model
+qualification**, the same state the GPU-tower cell above shipped in):
+
+- **T0 (static, zero GPU)**: `assert-static.sh` confirms the three "not admitted on TP4" throws
+  are gone and the DFlash negative boundary is intact at all three sites, and that the
+  CPU-tower → `TensorPlacement::Host` mapping is wired (non-empty variant). The `test_quasar_load_plan`
+  host-side unit asserts TP4 Vision is admitted for both a GPU and a CPU tower with the tower
+  resident only on the selected encoder device (GPU tower on rank 0; CPU tower as a host object on
+  rank 0 only).
+- **T2 (numeric, text-only zero side-effect)**: `check-equivalence.sh` — the with-change build and
+  a clean `61df7237` baseline build (built by stashing the change; the `.history` `3f04bdeb`
+  baseline is 18 commits behind and numeric-divergent, so it is not a valid baseline here) produce
+  token-for-token identical text-only output, confirming the gate removals do not perturb the
+  text path (the removed branches are `tp==4 && vision && cpu`-gated and never execute in a
+  text-only run).
+- **Two-card (operand-level, not four-card qualification)**: the shared CPU-tower mechanism
+  (host encoding + H2D embedding upload + 128 MiB Program-local cache) is the already-qualified TP2
+  path; the gate removals leave it untouched (TP2 does not hit any removed branch), so it is
+  recorded as operand-level evidence only and does not substitute for the four-card whole-model
+  gate.
+
+**Four-card whole-model qualification (PENDING — the acceptance gate for this cell).** To close:
+build the `61df7237` + `tp4-cpu-vision-tower` TP4 `ninfer` serve binary, deploy it to the four-card
+NVLink host (`s1`, 192.168.2.200), stop the current TP4 serve, drain the cards, and run the three
+cells — QUASAR `--tp 4 --devices 0,1,2,3 --vision --vision-device cpu`, official NVFP4 with the
+same flags, and the fast-decode intersection `--tp 4 --vision --vision-device cpu --volta-fast-decode`
+— asserting: a whole-image request returns HTTP 200 with the image encoded and fused and text
+generation completing; the four ranks hold **zero** GPU vision bytes (rank 0's vision footprint is a
+host object, not a device object); and a single host FP32 tower copy is present. This is deferred
+because it requires stopping the host's production TP4 serve; it is recorded here as pending,
+matching the GPU-tower cell's "admitted, pending four-card qualification" status.
+
 ## v0.2.1: QUASAR concurrent decode
 
 QUASAR TP4 Text/MTP4 now has qualified C2/C4/C8 batched projections, packet/norm handoff,
@@ -103,7 +152,8 @@ requests require queueing at this capacity. Increase `--kv-capacity` only within
 VRAM; `--kv-capacity auto` resolves capacity at startup. Cold long prefills also stagger
 decode readiness even when there is enough KV. Both numerical flags remain default-off;
 this command opts in and can change generated outputs. TP4 DFlash remains unsupported; TP4
-Vision (GPU-resident tower on the primary rank) is admitted, pending four-card qualification.
+Vision (a GPU-resident tower on the primary rank, or a CPU-resident tower held as one host FP32
+copy by rank 0) is admitted, pending four-card qualification.
 
 ### 1Cat 1.5.2: complete-code MTP4 comparison (2026-11-08)
 
@@ -852,9 +902,10 @@ output head and MTP stem remain BF16. The result is 31.30 GB (decimal). Its iden
 See the [native artifact contract](maintainer/qwen3.8-27b-artifact.md#native-block-128-fp8-textmtp-package).
 
 The selected TP4 domain is Qwen3.8-27B official NVFP4, QUASAR NVFP4 and native FP8 Text/MTP
-on SM70. Native FP8 requires TP4; all three TP4 routes exclude DFlash. The QUASAR TP4 route
-additionally admits Vision (GPU-resident tower on the primary rank), pending four-card
-qualification; the official NVFP4 and native FP8 TP4 routes remain text-only. The older
+on SM70. Native FP8 requires TP4; all three TP4 routes exclude DFlash. The QUASAR and official
+NVFP4 TP4 routes additionally admit Vision (a GPU-resident tower on the primary rank, or a
+CPU-resident tower held as one host FP32 copy by rank 0), pending four-card qualification; only
+the native FP8 TP4 route remains text-only. The older
 official NVFP4/native FP8 graph/eager, MTP commit, prefix-cache, HTTP and occupancy/capacity
 measurements in this section were obtained on the separate four-card host.
 The existing TP2 and 1Cat tables above are not relabeled as TP4 measurements.
