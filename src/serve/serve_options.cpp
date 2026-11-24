@@ -136,7 +136,7 @@ std::string serve_usage_text(const char* argv0) {
            "       --prefill-decode-target-ms N: proportional decode compensation interval while prefilling (>= 10, default 100)\n"
            "       --prefill-decode-rounds N: fixed decode rounds between prefill steps (1..64); explicit use selects fixed mode, overriding the proportional default\n"
            "       --volta-long-attention: experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ\n"
-           "       --volta-fast-decode: experimental QUASAR TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ.\n"
+           "       --volta-fast-decode: experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
            "       --ram-kv-window: experimental approximate Q/K mean-vector RAM-KV; one SM70 27B Text/MTP request, TP1/TP2/PP2\n"
            "       RAM archive budget defaults to 32000000000 bytes (not process RSS); disabled without the window option\n"
            "       --default-max-tokens defaults to " +

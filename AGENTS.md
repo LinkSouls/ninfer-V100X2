@@ -116,11 +116,12 @@ measurements of this target. The supported identities are
 `qwen3.8-27b/nvfp4`, `qwen3.8-27b/fp8`, `qwen3.8-27b/gguf-q4-k-m`, and
 `qwen3.6-35b-a3b/groupwise-int`.
 The explicitly requested QUASAR trial adds `qwen3.8-27b/quasar-nvfp4`, currently restricted to
-SM70 TP2 Text/None/MTP/DFlash, TP2/TP4 image/video Vision (GPU- or CPU-resident tower) with
-None/MTP, experimental TP4 Text/None/MTP, and experimental PP2 Text/None/MTP. Vision excludes
-DFlash and PP2; the CPU tower (`--vision-device cpu`) is admitted on TP2 and TP4 as a single
-host FP32 copy, and Vision remains combinable with the fast-decode numerical profile. Vision admits the default-off long-attention profile on TP2 with complete INT8 group-64
-KV (TP4 Vision keeps the ordinary attention profile, long-attention×Vision stays TP2-only). It registers the published QUASAR v3 container identity, preserves its
+SM70 TP1 Text/None/MTP, TP2 Text/None/MTP/DFlash, TP2/TP4 image/video Vision (GPU- or
+CPU-resident tower) with None/MTP, experimental TP4 Text/None/MTP, and experimental PP2
+Text/None/MTP. Vision excludes DFlash and PP2; the CPU tower (`--vision-device cpu`) is admitted
+on TP2 and TP4 as a single host FP32 copy, and Vision remains combinable with the fast-decode
+numerical profile. Vision admits the default-off long-attention profile on TP2 with complete
+INT8 group-64 KV (long-attention×Vision and long-attention×DFlash stay TP2-only). It registers the published QUASAR v3 container identity, preserves its
 256 NVFP4 parents and FP32 activation divisors, and keeps its W8 vocabulary/MTP and BF16 GDN
 controls and optional W8/BF16 DFlash2 package. The 27B draft window remains at most seven.
 This artifact's QAT/conversion quality is not established by inference smoke tests.
@@ -176,7 +177,7 @@ The 27B draft window is at most seven. On this V100X2, the verified DFlash profi
 capacity with a 1024-token prefill chunk, not the 180000-capacity MTP acceptance profile.
 
 The optional `volta_long_attention` profile admits SM70 27B TP2/TP4, PP1 experimental 1–8-request
-Text/None/MTP and TP2 Vision/None/MTP with complete INT8 group-64 KV, without RAM-KV. It retains every
+Text/None/MTP and TP2 Text/DFlash or Vision/None/MTP with complete INT8 group-64 KV, without RAM-KV. It retains every
 causally visible key but changes split partitioning, softmax association and PV accumulation;
 it is default-off and not bit-equivalent to ordinary attention. The 104-question local GPQA
 comparison is behavioral evidence, not a full 198-question evaluation or proof of losslessness.
@@ -196,8 +197,10 @@ qualification for this release uses the QUASAR v3 TP2/MTP4 artifact; no new GPQA
 Release 0.1.2 contains these Vision changes and an optional qualified Linux SM70 prebuilt;
 QUASAR TP4 qualification is recorded separately and ships in release 0.2.0.
 
-The optional `volta_fast_decode` profile is default-off and admits QUASAR SM70 TP2/TP4
-None/MTP (combinable with Vision; DFlash is not). It selects packed NVFP4 parents with FP32 scale-after-K-reduction and
+The optional `volta_fast_decode` profile is default-off and admits QUASAR SM70 TP1/TP2/TP4
+Text/None/MTP (combinable with Vision) and TP2 Text/DFlash. DFlash keeps its native W8/BF16
+drafter; its target verifier separately admits the optional seven/eight-query complete-history
+long-attention profile. Fast decode selects packed NVFP4 parents with FP32 scale-after-K-reduction and
 shape-specific packed MTP W8 reductions. The normal profile retains per-group FP16 scaling
 with the same exact weight layout, fusion and communication optimizations. Both paths keep
 original codes/scales/divisors and one resident copy. The fast profile can change logits and
@@ -208,6 +211,14 @@ removed the fixed speed goal and requested six decode trials, retaining MTP4: at
 overlap, MTP tail fusion, TP2 communication/norm, NVFP4 QPN scheduling, GDN value tiles,
 and verified history lookup. Neither 200 nor 250 tok/s is a completion condition or measured limit.
 No current-combination GPQA result is available.
+The 2026-11-15 TP2 DFlash7 follow-up ports both default-off numerical experiments.
+At the saved 85K raw-prefix fixture, ordinary/long/fast/both measure
+122.647/167.494/128.106/168.149 committed wall tok/s, two repetitions each.
+These are changed-output profiles, not exact-output kernel gains or quality scores.
+Long-only and combined actual-85K Graph/eager ID/logit/counter gates pass;
+short state/teacher-forced and independent FP64 Op checks pass. The HumanEval
+32-task throughput subset measures 301.212->302.380 with both; 2/64 outputs change.
+No new GPQA or pass@1 is established. See docs/performance.md for workload limits.
 The earlier remote TP4 campaign retains MTP4 and that host's 220 W / 1200 MHz limits. After the
 216.934 tok/s result, the user requested a measured same-host 1Cat comparison and reopened
 optimization toward a 300 committed tok/s stretch target at 85000 occupied input tokens.

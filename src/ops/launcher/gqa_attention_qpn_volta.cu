@@ -96,10 +96,22 @@ void gqa_attention_verify_qpn_volta_launch(
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data));
         };
         if (invocation.width == 5) {
-            issue(gqa_attention_verify5_qpn_volta_partial_i8_kernel<Geometry, MultiBatch, Masked, CacheInput, KvCodec>, 0);
+issue(gqa_attention_verify5_qpn_volta_partial_i8_kernel<Geometry, MultiBatch, Masked, CacheInput, KvCodec>, 0);
+        } else if (invocation.width == 6) {
+            issue(gqa_attention_verify_qpn_volta_partial_i8_kernel<Geometry, MultiBatch, Masked, CacheInput, KvCodec, 6>,
+                  kGqaVerifyQpnDynamicBytes<Geometry, 6>);
+        } else if constexpr (Geometry::QHeads == 12) {
+            if (invocation.width == 7) {
+                issue(gqa_attention_verify_qpn_volta_partial_i8_kernel<Geometry, MultiBatch, Masked, CacheInput, KvCodec, 7>,
+                      kGqaVerifyQpnDynamicBytes<Geometry, 7>);
+            } else if (invocation.width == 8) {
+                issue(gqa_attention_verify_qpn_volta_partial_i8_kernel<Geometry, MultiBatch, Masked, CacheInput, KvCodec, 8>,
+                      kGqaVerifyQpnDynamicBytes<Geometry, 8>);
+            } else {
+                throw std::invalid_argument("unsupported QPN verifier width");
+            }
         } else {
-            issue(gqa_attention_verify_qpn_volta_partial_i8_kernel<Geometry, MultiBatch, Masked, CacheInput, KvCodec>,
-                  kGqaVerifyQpnDynamicBytes);
+            throw std::invalid_argument("unsupported QPN verifier geometry/width");
         }
         CUDA_CHECK(cudaGetLastError());
     };
