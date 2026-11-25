@@ -373,6 +373,8 @@ public:
     [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] const SpeculativeStats& speculative_stats_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] SpeculativeBackend speculative_backend() const noexcept;
+    // Per-lane MTP decode-ready predicate (mirrors the invariant decode_mtp_batch enforces).
+    [[nodiscard]] bool mtp_lane_decode_ready(std::uint32_t lane) const noexcept;
 
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     [[nodiscard]] DiskTierStats disk_tier_stats() const noexcept;

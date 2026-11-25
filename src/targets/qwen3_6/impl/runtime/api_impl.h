@@ -228,6 +228,12 @@ SpeculativeBackend Program<Variant>::speculative_backend() const noexcept {
 }
 
 template <>
+bool Program<Variant>::mtp_lane_decode_ready(std::uint32_t lane) const noexcept {
+    // Fail-safe: an absent impl means the lane cannot be verified ready, so it is not admitted.
+    return impl_ != nullptr && impl_->mtp_lane_decode_ready(lane);
+}
+
+template <>
 MemorySummary Program<Variant>::memory_summary() const noexcept {
     return impl_->memory_summary();
 }

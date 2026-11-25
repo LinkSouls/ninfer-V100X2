@@ -616,6 +616,22 @@ private:
         invalidate_lane_plans(lane);
     }
 
+    // A decode-ready MTP lane whose state is not MTP-aligned is a genuine engine-scope desync
+    // (the p12 multi-lane + MTP interaction). It is isolated to a contained per-request error --
+    // the lane is freed and the request completed as unavailable -- so the ready lanes, and the
+    // engine, keep serving, instead of one bad row aborting the batch and locking the whole
+    // executor (the regression that 503-stormed production). The lane's resources are released,
+    // not deferred, so a desynced lane cannot livelock.
+    void isolate_not_ready_decode_lane(std::uint32_t lane) {
+        const std::shared_ptr<Request> request = slots_[lane];
+        if (request == nullptr) { return; }
+        const std::exception_ptr error = std::make_exception_ptr(RequestError(
+            RequestErrorKind::Unavailable,
+            "MTP lane is not decode-ready; request isolated to preserve engine availability"));
+        fail_request_scope(request, lane, error);
+        if (slots_[lane] != nullptr) { remove_completed_slot(lane); }
+    }
+
     // --- Multi-lane prefill set helpers (p12). All run on the worker thread only. ---
     [[nodiscard]] std::uint32_t prefill_lane_count() const noexcept {
         std::uint32_t count = 0;
@@ -1168,14 +1184,37 @@ private:
 
     void run_decode_round(const RoundMembership& membership) {
         const auto round_started = Clock::now();
-        const std::span<const std::uint32_t> lanes = membership.lane_span();
+        // Admit only genuinely ready lanes to the batch. Non-MTP backends admit every
+        // decode-ready lane unchanged; MTP backends isolate a desynced lane (contained error)
+        // so it cannot abort the round and lock the engine.
+        const bool isolate_not_ready =
+            instance_.program->speculative_backend() == SpeculativeBackend::Mtp;
+        std::array<std::uint32_t, kMaximumConcurrency> ready_lanes{};
+        std::array<RoundBudget, kMaximumConcurrency> ready_budgets{};
+        std::size_t ready = 0;
+        for (std::size_t row = 0; row < membership.size; ++row) {
+            const std::uint32_t lane = membership.lanes[row];
+            if (isolate_not_ready && !instance_.program->mtp_lane_decode_ready(lane)) {
+                isolate_not_ready_decode_lane(lane);
+                continue;
+            }
+            ready_lanes[ready]   = lane;
+            ready_budgets[ready] = membership.budgets[row];
+            ++ready;
+        }
+        if (ready == 0) {
+            publish_runtime_stats();
+            return;
+        }
+        const std::span<const std::uint32_t> lanes(ready_lanes.data(), ready);
+        const std::span<const RoundBudget> budgets(ready_budgets.data(), ready);
         std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> previous_speculative{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const auto& stats = instance_.program->speculative_stats_lane(lanes[row]);
             previous_speculative[row] = {stats.drafted_tokens, stats.accepted_tokens};
         }
         const BatchedGeneratedRound round =
-            instance_.program->decode_batch(lanes, membership.budget_span());
+            instance_.program->decode_batch(lanes, budgets);
         // These are verification counters, not output-publication counters. Include
         // work already performed even if a stop or cancellation truncates the round.
         for (std::size_t row = 0; row < lanes.size(); ++row) {

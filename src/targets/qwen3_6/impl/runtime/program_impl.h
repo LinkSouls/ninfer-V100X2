@@ -3780,6 +3780,31 @@ void ProgramImplCore::finish_exact_hit(SequenceState& sequence, RequestControl& 
     request.exact_hit.reset();
 }
 
+// Per-lane MTP decode-ready predicate: mirrors, as a query, the invariant decode_mtp_batch
+// enforces before it dispatches GPU work. It is the single source of truth for "is this lane's
+// MTP state aligned enough to enter a decode round", so the executor can admit only ready lanes
+// and isolate a desynced one -- and decode_mtp_batch's pre-flight check calls this too, keeping
+// the two in lockstep. A lane whose state only advances inside a decode round (the MTP bridge and
+// body) is not transiently behind once desynced; treating it as ready would stall it forever, so
+// the caller is expected to isolate a false result, not defer it.
+bool ProgramImplCore::mtp_lane_decode_ready(std::uint32_t lane) const noexcept {
+    if (speculative_backend_ != SpeculativeBackend::Mtp || lane >= max_concurrency) { return false; }
+    const SequenceState& sequence = sequences[lane];
+    const RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Active) { return false; }
+    if (!sequence.kv || !sequence.kv->backend) { return false; }
+    if (sequence.kv->text.bound_row() < 0 || sequence.kv->backend->bound_row() < 0) { return false; }
+    if (sequence.execution_frontier >= capacity) { return false; }
+    if (sequence.mtp_kv_valid + (request.exact_hit ? 1U : 0U) != sequence.execution_frontier) {
+        return false;
+    }
+    if (sequence.ledger_frontier != sequence.execution_frontier + 1) { return false; }
+    if (sequence.ledger.size() != sequence.ledger_frontier) { return false; }
+    if (sequence.prefix_identity.size() != sequence.ledger_frontier) { return false; }
+    if (sequence.mtp_draft_count > draft_window) { return false; }
+    return true;
+}
+
 runtime::BatchedGeneratedRound
 ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                   std::span<const runtime::RoundBudget> budgets) {
@@ -3801,16 +3826,8 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             throw std::invalid_argument("MTP batch contains an invalid or duplicate lane");
         }
         const SequenceState& sequence = sequences[lane];
-        const RequestControl& request = requests[lane];
-        if (request.lifecycle != Lifecycle::Active ||
-            budgets[row].generated_tokens_remaining == 0 || !sequence.kv || !sequence.kv->backend ||
-            sequence.kv->text.bound_row() < 0 || sequence.kv->backend->bound_row() < 0 ||
-            sequence.execution_frontier >= capacity ||
-            sequence.mtp_kv_valid + (request.exact_hit ? 1U : 0U) != sequence.execution_frontier ||
-            sequence.ledger_frontier != sequence.execution_frontier + 1 ||
-            sequence.ledger.size() != sequence.ledger_frontier ||
-            sequence.prefix_identity.size() != sequence.ledger_frontier ||
-            sequence.mtp_draft_count > draft_window) {
+        // Reuse the per-lane predicate (single source of truth) plus the per-round budget check.
+        if (!mtp_lane_decode_ready(lane) || budgets[row].generated_tokens_remaining == 0) {
             throw std::logic_error("MTP batch row is not decode-ready");
         }
         maximum_frontier = std::max(maximum_frontier, sequence.execution_frontier);

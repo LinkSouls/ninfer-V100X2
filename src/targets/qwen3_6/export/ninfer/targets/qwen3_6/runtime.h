@@ -186,6 +186,12 @@ public:
     [[nodiscard]] const SpeculativeStats& speculative_stats_lane(std::uint32_t lane) const noexcept;
     // The instance's speculative decode backend (None | Mtp | DFlash), fixed at startup.
     [[nodiscard]] SpeculativeBackend speculative_backend() const noexcept;
+    // True when this lane's MTP state satisfies the decode-ready invariant that decode_batch
+    // enforces. Lets the executor admit only genuinely ready MTP lanes to a decode round and
+    // isolate a desynced lane to a contained per-request error, instead of one bad row aborting
+    // the whole batch and locking the engine. False when the instance has no MTP backend, the
+    // lane is out of range, or the lane is not in an active, MTP-aligned state.
+    [[nodiscard]] bool mtp_lane_decode_ready(std::uint32_t lane) const noexcept;
 
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     [[nodiscard]] DiskTierStats disk_tier_stats() const noexcept;
