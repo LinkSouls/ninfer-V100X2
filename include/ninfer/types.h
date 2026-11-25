@@ -165,6 +165,11 @@ struct EngineOptions {
     // Target interval in milliseconds (>= 10) between decode rounds while a request is
     // prefilling, used when `prefill_decode_rounds` is unset.
     std::uint32_t prefill_decode_target_ms = 100;
+    // p12: max prefill lanes packed into one batched prefill execution unit (T = K*step tokens).
+    // Validated >= 2 by the serve layer; the effective K is clamped to max_concurrency. Consumed
+    // by the multi-lane executor's batch packing (sub-change 3); until that lands the knob is an
+    // inert config contract (validated + bannered) and single-lane prefill is unchanged.
+    std::uint32_t prefill_batch = 4;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // Optional disk third tier for host historical KV. When `disk_kv_dir` is non-empty AND
     // `disk_kv_capacity_gib` is > 0, branches demoted from the host prefix budget are persisted

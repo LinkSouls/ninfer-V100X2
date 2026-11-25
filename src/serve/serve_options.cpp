@@ -117,7 +117,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--rope native|yarn] [--yarn-factor F] [--yarn-origin O] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
-           "[--prefill-chunk N] [--prefill-step-tokens N] [--prefill-decode-target-ms N] [--prefill-decode-rounds N]"
+           "[--prefill-chunk N] [--prefill-step-tokens N] [--prefill-decode-target-ms N] [--prefill-decode-rounds N] [--prefill-batch N]"
            "[--log-stats-interval-ms N] [--device N] [--tp 1|2|4] "
            "[--devices N,...] [--storage-device N] "
            "[--max-request-mib N] [--media-cache-mib N] [--media-live-mib N] "
@@ -135,6 +135,7 @@ std::string serve_usage_text(const char* argv0) {
            "       --prefill-step-tokens N: sub-step bounding one prefill execution unit (128-aligned, in [128, prefill-chunk]; default: unset = no split, step = prefill-chunk)\n"
            "       --prefill-decode-target-ms N: proportional decode compensation interval while prefilling (>= 10, default 100)\n"
            "       --prefill-decode-rounds N: fixed decode rounds between prefill steps (1..64); explicit use selects fixed mode, overriding the proportional default\n"
+           "       --prefill-batch N: max prefill lanes packed into one batched prefill unit (>= 2; effective K clamped to --max-concurrency; default 4)\n"
            "       --volta-long-attention: experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ\n"
            "       --volta-fast-decode: experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
            "       --ram-kv-window: experimental approximate Q/K mean-vector RAM-KV; one SM70 27B Text/MTP request, TP1/TP2/PP2\n"
@@ -293,6 +294,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--prefill-decode-rounds") {
             options.prefill_decode_rounds = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--prefill-decode-rounds"), "prefill-decode-rounds"));
+        } else if (arg == "--prefill-batch") {
+            options.prefill_batch = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-batch"), "prefill-batch"));
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
@@ -479,6 +483,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
     } else if (options.prefill_decode_target_ms < 10) {
         throw std::invalid_argument("--prefill-decode-target-ms must be at least 10");
+    }
+    if (options.prefill_batch < 2) {
+        // A batch of one is the pre-existing single-lane path, which is the default when
+        // --max-concurrency is 1; an explicit --prefill-batch below 2 is a misconfiguration.
+        throw std::invalid_argument("--prefill-batch must be at least 2");
     }
     product::validate_speculative_cli_options(options.speculative);
     if (!options.enable_vision && options.vision_device == VisionDevice::Cpu) {
