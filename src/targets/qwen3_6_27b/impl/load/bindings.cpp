@@ -48,6 +48,8 @@ NumericFormat endpoint_format(WeightsProfile weights_profile) {
     case WeightsProfile::Qwen38QuasarNvfp4:
         return NumericFormat::W8G32_F16S;
     case WeightsProfile::Qwen38Nvfp4:
+    case WeightsProfile::Qwen38Coder390Nvfp4W4A4:
+    case WeightsProfile::Qwen38Coder390Nvfp4W4A4W8A8:
         return NumericFormat::FP8_E4M3FN_ROW_BF16S;
     case WeightsProfile::Qwen38Fp8:
         return NumericFormat::BF16;
@@ -481,6 +483,72 @@ void bind_qwen38_fused_text_layers(artifact::Binder& binder, BindingPlan& out,
             target.mlp.gate_up = bind_weight(binder, prefix + "mlp/gate_up", matrix_format, {34816, 5120});
             target.mlp.down    = bind_weight(binder, prefix + "mlp/down", matrix_format, {5120, 17408});
         }
+    }
+}
+
+// Coder390 mixed-precision NVFP4 profiles. The text-layer weight distribution matches the
+// official NVFP4 profile (NVFP4 MLP below layer 56, FP8 elsewhere), but the binding here is a
+// true per-object dispatch: each projection resolves its own declared format via
+// Binder::tensor_format and routes to the matching decode entry, so every weight object binds
+// through its standalone-profile entry regardless of the profile's nominal class.
+void bind_coder390_fused_text_layers(artifact::Binder& binder, BindingPlan& out) {
+    const auto bind_projection = [&](const std::string& name, std::int32_t rows,
+                                     std::int32_t columns, const std::string& divisor) {
+        const auto format = binder.tensor_format(name);
+        if (format == NumericFormat::NVFP4) {
+            return bind_nvfp4_weight(binder, name, rows, columns, divisor);
+        }
+        return bind_weight(binder, name, format, {static_cast<std::uint64_t>(rows),
+                                                  static_cast<std::uint64_t>(columns)});
+    };
+    for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
+        TextLayerPlan& target    = out.text_layers[layer];
+        const std::string prefix = "text/layers/" + std::to_string(layer) + "/";
+        target.input_norm        = artifact::bind_device_tensor(binder, prefix + "input_norm",
+                                                                NumericFormat::BF16, {5120});
+        target.is_full_attention = is_full_layer(layer);
+        if (target.is_full_attention) {
+            target.attention.projection = FusedAttentionProjectionPlan{
+                .query_key_gate_value = bind_projection(
+                    prefix + "attention/query_key_gate_value", 14336, 5120,
+                    prefix + "attention/input_projection/input_scale_divisor"),
+            };
+            target.attention.query_norm = artifact::bind_device_tensor(
+                binder, prefix + "attention/query_norm", NumericFormat::BF16, {256});
+            target.attention.key_norm = artifact::bind_device_tensor(
+                binder, prefix + "attention/key_norm", NumericFormat::BF16, {256});
+            target.attention.output =
+                bind_projection(prefix + "attention/output", 5120, 6144,
+                    prefix + "attention/output_projection/input_scale_divisor");
+        } else {
+            target.gdn.a_log       = artifact::bind_device_tensor(binder, prefix + "gdn/a_log",
+                                                                  NumericFormat::FP32, {48});
+            target.gdn.dt_bias     = artifact::bind_device_tensor(binder, prefix + "gdn/dt_bias",
+                                                                  NumericFormat::FP32, {48});
+            target.gdn.convolution = artifact::bind_device_tensor(
+                binder, prefix + "gdn/convolution", NumericFormat::BF16, {4, 10240});
+            target.gdn.control_projection = FusedGdnControlProjectionPlan{
+                .a_b_projection =
+                    bind_weight(binder, prefix + "gdn/a_b_projection",
+                                binder.tensor_format(prefix + "gdn/a_b_projection"), {96, 5120}),
+            };
+            target.gdn.input_projection = FusedGdnInputProjectionPlan{
+                .query_key_value_z =
+                    bind_projection(prefix + "gdn/query_key_value_z", 16384, 5120,
+                        prefix + "gdn/input_projection/input_scale_divisor"),
+            };
+            target.gdn.norm   = artifact::bind_device_tensor(binder, prefix + "gdn/norm",
+                                                             NumericFormat::BF16, {128});
+            target.gdn.output = bind_projection(prefix + "gdn/output", 5120, 6144,
+                prefix + "gdn/output_projection/input_scale_divisor");
+        }
+        target.post_attention_norm = artifact::bind_device_tensor(
+            binder, prefix + "post_attention_norm", NumericFormat::BF16, {5120});
+        target.mlp.gate_up =
+            bind_projection(prefix + "mlp/gate_up", 34816, 5120,
+                            prefix + "mlp/gate_up_projection/input_scale_divisor");
+        target.mlp.down = bind_projection(prefix + "mlp/down", 5120, 17408,
+                                          prefix + "mlp/down_projection/input_scale_divisor");
     }
 }
 
@@ -1058,6 +1126,10 @@ if (features.volta_fast_decode && (!quasar || (tp != 1 && tp != 2 && tp != 4) ||
     case WeightsProfile::Qwen38GgmlK:
         bind_qwen38_fused_text_layers(binder, out, NumericFormat::GGML_K);
         break;
+    case WeightsProfile::Qwen38Coder390Nvfp4W4A4:
+    case WeightsProfile::Qwen38Coder390Nvfp4W4A4W8A8:
+        bind_coder390_fused_text_layers(binder, out);
+        break;
     default:
         throw std::invalid_argument("qwen3_6_27b: invalid weights profile");
     }
@@ -1102,15 +1174,26 @@ if (features.volta_fast_decode && (!quasar || (tp != 1 && tp != 2 && tp != 4) ||
     out.mtp.final_norm = bind_mtp("mtp/final_norm", NumericFormat::BF16, {5120});
 
     // Optional Qwen3.8 DFlash2 package: native GGUF-derived artifacts carry BF16 projections;
-    // official NVFP4 v3 carries W8 projections. Norms, convolution and selector stay BF16.
-    // Disabled draft objects are validated without making them resident.
+    // official NVFP4 v3 and the coder390 NVFP4 mixed-precision containers carry W8 projections.
+    // Norms, convolution and selector stay BF16. Disabled draft objects are validated without
+    // making them resident.
+    const bool is_coder390 = weights_profile == WeightsProfile::Qwen38Coder390Nvfp4W4A4 ||
+                             weights_profile == WeightsProfile::Qwen38Coder390Nvfp4W4A4W8A8;
     const bool has_dflash2 = binder.has_tensor("dflash/feature_projection");
+    if (is_coder390 && features.dflash()) {
+        throw std::invalid_argument(
+            "qwen3.8-27b: the coder390 DFlash2 package is the independent-context drafter "
+            "variant, projected and validated only; --spec dflash is not admitted for this identity");
+    }
     if (features.dflash() && !has_dflash2) {
         throw std::invalid_argument("qwen3.8-27b: --spec dflash requires the DFlash2 package in the artifact");
     }
     if (has_dflash2) {
-        out.dflash.projection_format = (weights_profile == WeightsProfile::Qwen38Nvfp4 || quasar)
+        out.dflash.projection_format = (weights_profile == WeightsProfile::Qwen38Nvfp4 || quasar ||
+                                        is_coder390)
                                             ? NumericFormat::W8G32_F16S : NumericFormat::BF16;
+        // For coder390, features.dflash() is false here (it is rejected above for that identity),
+        // so its DFlash2 objects are always ValidateOnly: projected and validated, never resident.
         const artifact::TensorPlacement dflash_placement =
             features.dflash() ? artifact::TensorPlacement::Device
                                : artifact::TensorPlacement::ValidateOnly;
@@ -1152,6 +1235,17 @@ if (features.volta_fast_decode && (!quasar || (tp != 1 && tp != 2 && tp != 4) ||
             bind_dflash("dflash/candidate_selector/predecessor_codebook", {248320, 256});
         out.dflash.selector_successor_codebook =
             bind_dflash("dflash/candidate_selector/successor_codebook", {248320, 256});
+        if (is_coder390) {
+            // Independent-context drafter variant: the context K/V are 1024x5120 W8 projections
+            // (not aliases of the QKV rows). They are projected and validated, never executed.
+            for (std::size_t layer = 0; layer < out.dflash.layers.size(); ++layer) {
+                const std::string prefix = "dflash/layers/" + std::to_string(layer) + "/";
+                artifact::bind_tensor(binder, prefix + "attention/context_key",
+                                      out.dflash.projection_format, {1024, 5120}, dflash_placement);
+                artifact::bind_tensor(binder, prefix + "attention/context_value",
+                                      out.dflash.projection_format, {1024, 5120}, dflash_placement);
+            }
+        }
     }
 
     // The Vision tower is the one component the ShardPlan never splits: it is a whole, unsharded

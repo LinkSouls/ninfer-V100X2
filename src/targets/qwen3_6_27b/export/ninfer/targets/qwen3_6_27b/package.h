@@ -38,6 +38,8 @@ enum class WeightsProfile : std::uint8_t {
     Qwen38QuasarNvfp4,
     Qwen38Fp8,
     Qwen38GgmlK,
+    Qwen38Coder390Nvfp4W4A4,
+    Qwen38Coder390Nvfp4W4A4W8A8,
 };
 
 using Frontend       = qwen3_6::Frontend;

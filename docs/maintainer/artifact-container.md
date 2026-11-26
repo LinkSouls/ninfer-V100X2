@@ -79,15 +79,61 @@ with no loading semantics. A writer naturally emits them as zero; a reader need 
 All object offsets in JSON are relative to `payload_offset`. The prefix contains no file size,
 flags, checksum, object count, identity fields, directory offset, or extension area.
 
-### 2.3 Narrow Qwen3.8 upstream-v3 compatibility
+### 2.3 Qwen3.8 upstream-v3 compatibility registry
 
 The generic container contract remains version 2. The reader has one target-private compatibility
-adapter for the official single-file Qwen3.8-27B NVFP4 artifact with magic
-`4e 49 4e 46 45 52 00 03`. It validates that v3 directory, projects its physical objects and
-logical `bindings`/`uses` records into the version-2 logical directory, and preserves the original
-payload offsets and packed bytes. The adapter is not a generic version-3 reader and does not add a
-second artifact identity; the projected result resolves to `qwen3.8-27b/nvfp4`. Its v3 DFlash2
-objects are intentionally outside the selected target plan.
+adapter for the single-file Qwen3.8-27B upstream v3 artifact with magic
+`4e 49 4e 46 45 52 00 03`. The adapter is not a generic version-3 reader: it validates that v3
+directory, projects its physical objects and logical `bindings`/`uses` records into the version-2
+logical directory, and preserves the original payload offsets and packed bytes.
+
+The v3 directory carries no weights-profile field, so v3 admission is a closed registered-container
+registry, not a name gate. Each registry entry pins:
+
+- the 16-byte container ID at file offsets 16..31;
+- the expected `metadata.name`;
+- the expected object count;
+- the expected tensor-format multiset;
+- the expected DFlash2 projected-object count;
+- the explicit `(model_id, weights_id)` the container resolves to.
+
+A v3 container is admitted only when its container ID, `metadata.name`, object count, and
+tensor-format multiset all match one entry:
+
+- an ID that is not in the registry is rejected as an unregistered v3 container;
+- an ID that matches an entry but whose `metadata.name`, object count, or format multiset has
+  drifted is rejected as a container-profile mismatch.
+
+Both rejections are deterministic and fail closed before any target binding. Identity resolution
+never depends on a filename, an object count, or a representative tensor's format: the matched
+registry entry alone determines the projected identity.
+
+The registered v3 containers are:
+
+| Container | 16-byte container ID | `metadata.name` | Objects | Resolves to |
+|---|---|---|---:|---|
+| QUASAR v3 | `39be2299c2b94512abd51ffe079830f2` | `qwen3.8-27b` | 1590 | `qwen3.8-27b/quasar-nvfp4` |
+| official NVFP4 | `19c9ec11085642f1bbe340cd7cf6c207` | `qwen3.8-27b` | 1246 | `qwen3.8-27b/nvfp4` |
+| Coder390 W4A4 | `b7c88a4e31b84064916f0f4e675d3489` | `qwen3.8-27b-coder390-w4a4-mtp-dflash2` | 1256 | `qwen3.8-27b/coder390-nvfp4-w4a4` |
+| Coder390 W4A4-W8A8 | `0d236ca0a8c5482d91d85306e5c691cb` | `qwen3.8-27b-coder390-w4a4-w8a8-mtp-dflash2` | 1256 | `qwen3.8-27b/coder390-nvfp4-w4a4-w8a8` |
+
+The v3 `nvfp4` identity is itself mixed-precision (row-scaled-FP8 attention/GDN projections with
+NVFP4 MLP projections below layer 56, plus groupwise-int auxiliary tensors), and the Coder390
+containers mix the same format families. Each v3 weight object therefore carries its own declared
+format, and the target binder dispatches each logical projection by that object's format to the
+matching decode entry rather than assuming one format class per identity.
+
+The v3 DFlash2 component admits two drafter architectures. The alias architecture (QUASAR v3 and
+official NVFP4) makes the context K/V exact aliases of the QKV rows, projects 66 DFlash2 objects,
+and is the architecture the engine executes. The independent-context architecture (both Coder390
+containers) stores the context K/V as independent 1024×5120 W8G32 projections, projects 76 DFlash2
+objects, and is projected and validated only: the engine does not execute that drafter variant, and
+`--spec dflash` is deterministically rejected for the Coder390 identities. All projected DFlash2
+objects remain outside the selected target plan unless a startup feature admits them.
+
+Adding a v3 container means adding one registry entry and the matching target identity in the same
+change; the Coder390 Q6_K container (ID `39847b87b7ea4a54a78efd1a3db8ac58`), which uses the
+`gguf_blocks_v1` layout, is not in this registry.
 
 ## 3. JSON directory
 
@@ -211,7 +257,7 @@ The version-2 registry contains:
 |---|---|---|
 | tensor numeric format | `BF16`, `FP32`, `I32`, `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S`, `NVFP4`, `FP8_E4M3FN_ROW_BF16S`, `GGML_K` | [`tensor-formats.md`](tensor-formats.md) |
 | `model_id` | `qwen3.6-27b`, `qwen3.6-35b-a3b`, `qwen3.8-27b` | respective [Qwen3.6-27B](qwen3.6-27b-artifact.md), [Qwen3.6-35B-A3B](qwen3.6-35b-a3b-artifact.md), or [Qwen3.8-27B](qwen3.8-27b-artifact.md) artifact reference |
-| `(model_id, weights_id)` | `qwen3.6-27b/groupwise-int`, `qwen3.6-27b/nvfp4`, `qwen3.6-35b-a3b/groupwise-int`, `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, `qwen3.8-27b/gguf-q4-k-m` | respective [Qwen3.6-27B](qwen3.6-27b-artifact.md), [Qwen3.6-35B-A3B](qwen3.6-35b-a3b-artifact.md), or [Qwen3.8-27B](qwen3.8-27b-artifact.md) artifact reference |
+| `(model_id, weights_id)` | `qwen3.6-27b/groupwise-int`, `qwen3.6-27b/nvfp4`, `qwen3.6-35b-a3b/groupwise-int`, `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, `qwen3.8-27b/quasar-nvfp4`, `qwen3.8-27b/coder390-nvfp4-w4a4`, `qwen3.8-27b/coder390-nvfp4-w4a4-w8a8`, `qwen3.8-27b/gguf-q4-k-m` | respective [Qwen3.6-27B](qwen3.6-27b-artifact.md), [Qwen3.6-35B-A3B](qwen3.6-35b-a3b-artifact.md), or [Qwen3.8-27B](qwen3.8-27b-artifact.md) artifact reference |
 | tensor layout | `contiguous-le-v1`, `row-split-k128-v1`, `blockscale-k16-m128x4-v1`, `row-scale-v1`, `ggml-k256-v1` | [`storage-layouts.md`](storage-layouts.md) |
 | resource encoding | `raw-bytes-v1` | [`storage-layouts.md`](storage-layouts.md) |
 

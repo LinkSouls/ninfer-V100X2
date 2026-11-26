@@ -122,6 +122,12 @@ public:
     // targets use this read-only probe to bind them only when the startup feature selects them.
     [[nodiscard]] bool has_tensor(std::string_view name) const noexcept;
 
+    // The declared numeric format of a bound tensor object. Supports per-object format
+    // dispatch for mixed-precision containers: a target resolves each logical projection's
+    // own declared format and routes it to the matching decode entry, rather than assuming one
+    // format class per weights profile.
+    [[nodiscard]] NumericFormat tensor_format(std::string_view name) const;
+
     void set_shard_resolver(ShardResolver resolver);
     void set_device_mask_resolver(DeviceMaskResolver resolver);
 
