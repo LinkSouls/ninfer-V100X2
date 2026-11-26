@@ -189,10 +189,13 @@ public:
         return backend;
     }
 
-    // The scripted fake has no per-lane MTP desync state, so every lane is always decode-ready.
-    // (The real Program models a desynced lane; the fake only needs to satisfy the interface the
-    // executor's isolate-not-ready gate calls on an MTP instance.)
-    [[nodiscard]] bool mtp_lane_decode_ready(std::uint32_t) const noexcept { return true; }
+    // p12c interface conformance: a decode-ready (Active) scripted lane is MTP-decode-ready. The
+    // fake never models a desynced MTP lane, so the MTP isolation gate in run_decode_round is a
+    // no-op for the scripted tests. (The p12c MTP fix added this to the Program interface without
+    // updating this fake, which broke this test target's build; restored here.)
+    [[nodiscard]] bool mtp_lane_decode_ready(std::uint32_t lane) const noexcept {
+        return lane < max_concurrency_ && lanes_[lane].lifecycle == Lifecycle::Active;
+    }
 
     std::function<double(const ninfer::PreparationControl&)> media_preparation;
     double prepare_media(q36::PreparedPrompt&, const ninfer::PreparationControl& control) const {
@@ -250,12 +253,13 @@ public:
         return advance_prefill_lane(lane);
     }
 
-    rt::PrefillStepResult advance_prefill_lane(std::uint32_t lane) {
+    // The prefill step core, shared by the single-lane and batched paths so they advance a lane
+    // identically. No trace marker here; each entry point records its own.
+    rt::PrefillStepResult step_prefill(std::uint32_t lane) {
         Lane& state = lanes_[lane];
         if (state.lifecycle != Lifecycle::Prefilling || state.prefill_remaining == 0) {
             throw std::logic_error("scripted prefill has no remaining work");
         }
-        trace_.push_back('P');
         const bool complete = --state.prefill_remaining == 0;
         if (complete) {
             state.lifecycle = Lifecycle::Active;
@@ -268,6 +272,32 @@ public:
             .processed_prompt_tokens = 1,
             .complete = complete,
         };
+    }
+
+    rt::PrefillStepResult advance_prefill_lane(std::uint32_t lane) {
+        trace_.push_back('P');
+        return step_prefill(lane);
+    }
+
+    // p12b 2.3a (stage 1): the batched prefill unit. Advances each lane on the same single-lane
+    // step core; records a 'B' per lane so a test can assert the batched branch was actually taken
+    // (and handled the whole unit in one call, not K single-lane calls).
+    std::vector<rt::PrefillStepResult>
+    advance_prefill_batch(std::span<const std::uint32_t> lanes) {
+        std::vector<rt::PrefillStepResult> results;
+        results.reserve(lanes.size());
+        for (const std::uint32_t lane : lanes) {
+            trace_.push_back('B');
+            results.push_back(step_prefill(lane));
+        }
+        return results;
+    }
+
+    // p12b 2.3a (stage 1): a scripted lane is packable while it is prefilling with more than its
+    // final step remaining, mirroring ProgramImplCore::prefill_lane_packable (a full step left).
+    [[nodiscard]] bool prefill_lane_packable(std::uint32_t lane) const noexcept {
+        const Lane& state = lanes_[lane];
+        return state.lifecycle == Lifecycle::Prefilling && state.prefill_remaining >= 2;
     }
 
     void resolve_prefill_lane(std::uint32_t lane, bool finished) {
@@ -760,6 +790,65 @@ void test_prefill_decode_rounds(const q36::Frontend& frontend,
     expect(instance.program->all_lanes_idle(), "interleaving left a lane active");
 }
 
+// p12b 2.3a (stage 1): the batched prefill branch and the single-lane fallback branch are BOTH
+// exercised. With >=2 concurrently prefilling text lanes at a shared full step, the executor packs
+// them into one batched unit (advance_prefill_batch, 'B'); a lone lane, or one in its final tail
+// step, falls back to the single-lane path (advance_prefill_lane, 'P'). The C=1 run can never form
+// a >=2 unit, so it stays entirely on the single-lane path -- the C=1 invariance the batched unit
+// must not break.
+void test_prefill_batch_dual_branch(const q36::Frontend& frontend,
+                                    const ninfer::DeviceContext& device) {
+    // C=2: two concurrently prefilling lanes share several full steps, so the executor packs them
+    // into a batched unit for those steps, then falls back to single-lane for the tail. Both
+    // 'B' and 'P' must appear. prompt_tokens=6 gives a clear window where both lanes are >=2 steps
+    // from the tail (packable) at once; output_tokens=1 keeps the run purely in prefill.
+    {
+        ScriptedInstance instance{.loaded  = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                                  .program = std::make_unique<ScriptedProgram>(2),
+                                  .request_memory         = {},
+                                  .kv_capacity_resolution = {}};
+        instance.program->push_script(GenerationScript{.tokens = {0}});
+        instance.program->push_script(GenerationScript{.tokens = {0}});
+        auto options = executor_options(2);
+        options.prefill_batch = 2;
+        Executor executor(instance, options, device);
+        auto first  = submit_request(executor, frontend, 1, 6);
+        auto second = submit_request(executor, frontend, 1, 6);
+        const Outcome first_result  = await(std::move(first));
+        const Outcome second_result = await(std::move(second));
+        expect(first_result.ok && second_result.ok, "batched-prefill requests did not complete");
+        expect(first_result.content == "x" && second_result.content == "x",
+               "batched prefill changed a lane's output");
+        const std::string& trace = instance.program->trace();
+        expect(trace.find('B') != std::string::npos,
+               "the batched prefill branch was never taken with two concurrent full-step lanes");
+        expect(trace.find('P') != std::string::npos,
+               "the single-lane prefill fallback was never taken");
+        expect(instance.program->all_lanes_idle(), "batched prefill left a lane active");
+    }
+
+    // C=1: a single prefilling lane can never form a >=2 unit, so it stays entirely on the
+    // single-lane path (no 'B'). This is the C=1 invariance the batched unit must not break.
+    {
+        ScriptedInstance instance{.loaded  = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                                  .program = std::make_unique<ScriptedProgram>(1),
+                                  .request_memory         = {},
+                                  .kv_capacity_resolution = {}};
+        instance.program->push_script(GenerationScript{.tokens = {0}});
+        auto options = executor_options(1);
+        options.prefill_batch = 4;
+        Executor executor(instance, options, device);
+        auto first = submit_request(executor, frontend, 1, 6);
+        const Outcome first_result = await(std::move(first));
+        expect(first_result.ok && first_result.content == "x", "single-lane prefill did not complete");
+        expect(instance.program->trace().find('B') == std::string::npos,
+               "a single-lane run took the batched prefill branch");
+        expect(instance.program->trace().find('P') != std::string::npos,
+               "a single-lane run did not use the single-lane prefill path");
+        expect(instance.program->all_lanes_idle(), "single-lane prefill left a lane active");
+    }
+}
+
 void test_host_preparation_failure_releases_capacity(const q36::Frontend& frontend,
                                                      const ninfer::DeviceContext& device) {
     ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
@@ -865,6 +954,7 @@ int main() {
     test_prefill_decode_rounds(frontend, device, 1, 64);
     test_prefill_decode_rounds(frontend, device, 4, 64);
     test_prefill_decode_rounds(frontend, device, 4, 3);
+    test_prefill_batch_dual_branch(frontend, device);
     test_host_preparation_failure_releases_capacity(frontend, device);
     test_constraint_backend_guard(frontend, device);
     return failures == 0 ? 0 : 1;

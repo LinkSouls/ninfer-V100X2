@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace ninfer {
 struct DeviceContext;
@@ -171,6 +172,23 @@ public:
                                                                 const OutputSession* output_session,
                                                                 const std::atomic<bool>& cancelled);
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
+    // K-lane batched prefill unit (p12b 2.3a, stage 1). Advances up to K same-step prefill lanes
+    // as a single execution unit: the unit-scoped cross-lane KV page reservation is done up front
+    // for the whole unit, then each lane's forward runs serially on the existing single-lane
+    // prefill body. In this stage the per-lane forward is NOT yet concatenated to a T=K*step wide
+    // GEMM (that is the deferred deep pass), so the unit establishes the orchestration, the
+    // cross-lane require_pages, the equal-step packing and C=1 invariance, and does NOT yet
+    // produce a throughput gain. `lanes` must be packable same-step lanes (see
+    // prefill_lane_packable); returns one PrefillStepResult per lane, in input order. A
+    // single-lane unit is equivalent to advance_prefill_lane.
+    [[nodiscard]] std::vector<runtime::PrefillStepResult>
+    advance_prefill_batch(std::span<const std::uint32_t> lanes);
+    // True when this prefill lane is packable into a K-lane batched unit: it is a text lane (no
+    // vision, no prefix-checkpoint capture) with a full prefill step remaining, so its current step
+    // equals the shared step quantum and it can be packed with other full-step lanes. A lane in its
+    // final (shorter) tail step, a vision lane, or a checkpoint-capturing lane is NOT packable and
+    // falls back to the single-lane path (design D5).
+    [[nodiscard]] bool prefill_lane_packable(std::uint32_t lane) const noexcept;
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const runtime::RoundBudget> budgets);

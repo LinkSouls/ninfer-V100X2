@@ -48,6 +48,7 @@ public:
                            options.max_pending_requests),
           prefill_decode_rounds_(options.prefill_decode_rounds.value_or(0)),
           prefill_decode_target_ms_(options.prefill_decode_target_ms),
+          prefill_batch_(std::min(options.prefill_batch, max_concurrency_)),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           admission_capacity_(instance.program->admission_capacity()) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
@@ -821,6 +822,52 @@ private:
         publish_runtime_stats();
     }
 
+    // p12b 2.3a (stage 1): a batched prefill unit -- up to `prefill_batch_` packable same-step
+    // prefill lanes, driven as one execution unit.
+    struct PrefillBatchUnit {
+        std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+        std::size_t size = 0;
+        [[nodiscard]] std::span<const std::uint32_t> span() const noexcept {
+            return {lanes.data(), size};
+        }
+    };
+
+    // Collect up to `prefill_batch_` packable same-step prefill lanes into a batched unit, in
+    // ascending lane order. A lane is packable when it is a plain text lane with a full prefill
+    // step remaining (Program::prefill_lane_packable); tail/vision/checkpoint lanes are excluded
+    // and continue on the single-lane path (design D5).
+    [[nodiscard]] PrefillBatchUnit collect_prefill_batch() const {
+        PrefillBatchUnit unit;
+        for (std::uint32_t lane = 0; lane < max_concurrency_ && unit.size < prefill_batch_; ++lane) {
+            if (prefill_lanes_[lane] && instance_.program->prefill_lane_packable(lane)) {
+                unit.lanes[unit.size++] = lane;
+            }
+        }
+        return unit;
+    }
+
+    // Drive a batched prefill unit: one advance_prefill_batch for the whole unit (unit-scoped
+    // cross-lane require_pages + per-lane forward), then resolve each lane's step. Only called for
+    // a unit of size >= 2; a lone lane falls back to run_prefill_step.
+    void run_prefill_batch(const PrefillBatchUnit& unit) {
+        if (unit.size < 2) { throw std::logic_error("batched prefill unit has fewer than two lanes"); }
+        const std::vector<PrefillStepResult> results =
+            instance_.program->advance_prefill_batch(unit.span());
+        if (results.size() != unit.size) {
+            throw std::logic_error("batched prefill unit returned an inconsistent result count");
+        }
+        for (std::size_t row = 0; row < unit.size; ++row) {
+            const std::uint32_t lane = unit.lanes[row];
+            const auto request = slots_[lane];
+            if (request == nullptr) {
+                throw std::logic_error("batched prefill unit names a lane with no request");
+            }
+            const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
+            resolve_prefill_step(request, results[row], cancel_at_boundary);
+        }
+        publish_runtime_stats();
+    }
+
     // Decode compensation owed after one prefill execution unit. Fixed mode pays the configured
     // count; proportional mode pays one decode round per `prefill_decode_target_ms` of measured
     // prefill wall clock (clamped to [1, 32]), so the compensation scales with the device speed
@@ -1398,7 +1445,7 @@ private:
                 const bool have_pending          = expire_pending_requests();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
-                const RoundMembership membership = build_round_membership();
+                RoundMembership membership = build_round_membership();
 
                 if (prefill_lane_count() > 0) {
                     if (!membership.empty() &&
@@ -1406,13 +1453,32 @@ private:
                         run_decode_round(membership);
                         ++decode_rounds_since_prefill;
                         previous_unit_was_decode = true;
+                        // The membership is now stale: the round may have completed and cleared
+                        // lanes, so it must not be re-decoded below. Invalidate it; a fresh
+                        // membership is built next iteration.
+                        membership = RoundMembership{};
                     } else {
-                        const std::uint32_t lane       = next_prefill_lane();
-                        const auto step_started        = Clock::now();
-                        run_prefill_step(lane);
+                        const PrefillBatchUnit unit = collect_prefill_batch();
+                        const auto step_started     = Clock::now();
+                        if (unit.size >= 2) {
+                            // p12b 2.3a (stage 1): drive the packable same-step lanes as one batched
+                            // prefill unit (unit-scoped cross-lane require_pages + per-lane forward).
+                            run_prefill_batch(unit);
+                        } else {
+                            // Single-lane fallback (design D5): a lone prefill lane, or a set whose
+                            // active lanes are all non-packable (tail/vision/checkpoint), advances on
+                            // the existing single-lane path, untouched.
+                            const std::uint32_t lane = next_prefill_lane();
+                            run_prefill_step(lane);
+                        }
                         set_decode_compensation(Clock::now() - step_started);
                         decode_rounds_since_prefill = 0;
                         previous_unit_was_decode    = false;
+                        // A prefill unit just ran: the top-of-iteration membership no longer
+                        // reflects the lane set (a lane may have entered or left decode-ready), so
+                        // the fall-through below must not decode it. Invalidate it; a fresh
+                        // membership is built next iteration.
+                        membership = RoundMembership{};
                     }
                     // Multi-lane (p12): only block admission while the prefill set is full. With a
                     // free lane, fall through so the next pending request can enter prefill
@@ -1461,6 +1527,10 @@ private:
     const std::size_t max_outstanding_;
     const std::uint32_t prefill_decode_rounds_;
     const std::uint32_t prefill_decode_target_ms_;
+    // p12b 2.3a (stage 1): max packable prefill lanes in one batched unit; the configured
+    // `--prefill-batch` clamped to max_concurrency. 1 (or <2 active packable lanes) leaves all
+    // prefill on the existing single-lane path.
+    const std::uint32_t prefill_batch_;
     std::uint32_t decode_compensation_target_ = 0;
     const std::chrono::milliseconds pending_timeout_;
     const AdmissionResources admission_capacity_;

@@ -3312,6 +3312,67 @@ void ProgramImplCore::validate_licensed_tokens(std::span<const TokenId> tokens) 
     }
 }
 
+// p12b 2.3a (stage 1): the unit-scoped cross-lane RAM-KV page reservation. Reserve `sequence`'s
+// current-step pages (text + optional backend, plus every TP peer). Idempotent: a batched unit
+// reserves the whole unit up front, and the per-lane advance_prefill re-reserves the same range as
+// a no-op, so the single-lane path is byte-for-byte unchanged.
+void ProgramImplCore::reserve_prefill_ram_kv_pages(SequenceState& sequence,
+                                                   const RequestControl::Prefill& staged) {
+    if (ram_kv.gpu_tokens == 0 || staged.cursor >= staged.prompt_tokens) { return; }
+    const auto end = std::min(staged.prompt_tokens, staged.cursor + prefill_step * pipeline_chunks);
+    const auto require = [&](PagedKVAllocation& a) {
+        a.require_pages(staged.cursor / 64, (end + 63) / 64);
+    };
+    require(sequence.kv->text);
+    if (sequence.kv->backend) { require(*sequence.kv->backend); }
+    for (auto& peer : peers) {
+        require(*sequence.kv->text_peers[peer->rank - 1]);
+        if (sequence.kv->backend_peers[peer->rank - 1]) { require(*sequence.kv->backend_peers[peer->rank - 1]); }
+    }
+}
+
+// p12b 2.3a (stage 1): packable iff this is a text lane with a full prefill step remaining. All
+// full-step lanes share the same step quantum (prefill_step * pipeline_chunks), so they pack into
+// one K-lane unit; a lane in its final shorter tail step, a vision lane, or a
+// prefix-checkpoint-capturing lane is not same-step and stays on the single-lane path (D5).
+bool ProgramImplCore::prefill_lane_packable(std::uint32_t lane) const noexcept {
+    if (lane >= max_concurrency) { return false; }
+    const RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) { return false; }
+    const RequestControl::Prefill& staged = *request.prefill;
+    if (staged.vision) { return false; }
+    if (staged.capture_prefix_checkpoints) { return false; }
+    if (staged.cursor >= staged.prompt_tokens) { return false; }
+    const std::uint32_t quantum = prefill_step * pipeline_chunks;
+    return staged.prompt_tokens - staged.cursor >= quantum;
+}
+
+// p12b 2.3a (stage 1): K-lane batched prefill unit. The unit-scoped cross-lane RAM-KV reservation
+// runs up front for the whole unit, then each lane advances on the existing single-lane prefill
+// body. Stage 1 does NOT concatenate the lanes' activations to a T=K*step wide GEMM (the deferred
+// deep pass); each lane is independent, so the unit's per-lane token outputs are unchanged by
+// packing (C=1 invariance, and per-lane independence at K>1).
+std::vector<runtime::PrefillStepResult>
+ProgramImplCore::advance_prefill_batch(std::span<const std::uint32_t> lanes) {
+    if (lanes.empty()) { throw std::logic_error("batched prefill unit has no lanes"); }
+    // Unit-scoped cross-lane RAM-KV page reservation: the "cross-lane require_pages" the batched
+    // unit is defined by. Every packable lane is at the shared full step, so reserve the unit's
+    // pages as one unit before any forward runs.
+    for (const std::uint32_t lane : lanes) {
+        if (lane >= max_concurrency || !requests[lane].prefill) {
+            throw std::logic_error("batched prefill unit names a lane with no staged prefill");
+        }
+        reserve_prefill_ram_kv_pages(sequences[lane], *requests[lane].prefill);
+    }
+    // Per-lane forward: stage 1 runs the existing single-lane body serially for each lane.
+    std::vector<runtime::PrefillStepResult> results;
+    results.reserve(lanes.size());
+    for (const std::uint32_t lane : lanes) {
+        results.push_back(advance_prefill_lane(lane));
+    }
+    return results;
+}
+
 runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& sequence,
                                                             RequestControl& request) {
     if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) {
@@ -3329,16 +3390,11 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             if (staged.cursor >= sequence.ram_rank_frontier + 8192) {
                 refresh_ram_kv(sequence, staged.cursor);
             }
+            // The per-lane RAM-KV page reservation, factored so a batched unit (p12b 2.3a) can
+            // reserve the whole unit's pages up front. Idempotent, so this and the batched unit's
+            // up-front reservation both run with the same effect.
+            reserve_prefill_ram_kv_pages(sequence, staged);
             const auto end = std::min(staged.prompt_tokens, staged.cursor + prefill_step * pipeline_chunks);
-            const auto require = [&](PagedKVAllocation& a) {
-                a.require_pages(staged.cursor / 64, (end + 63) / 64);
-            };
-            require(sequence.kv->text);
-            if (sequence.kv->backend) { require(*sequence.kv->backend); }
-            for (auto& peer : peers) {
-                require(*sequence.kv->text_peers[peer->rank - 1]);
-                if (sequence.kv->backend_peers[peer->rank - 1]) { require(*sequence.kv->backend_peers[peer->rank - 1]); }
-            }
             const auto backend_end = staged.prepare_mtp ? std::min(capacity, end +
                 (end == staged.prompt_tokens && staged.initial_mtp_extent != 0
                     ? staged.initial_mtp_extent - 1 : 0U)) : 0U;
