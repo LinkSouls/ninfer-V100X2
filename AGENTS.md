@@ -135,6 +135,17 @@ cap. Active lane state images retain their separate 2 GiB cap. Restored lineage 
 host chunks; every active request receives private writable GPU pages and GDN state. This admits
 historical branch and completed-sibling restoration, not arbitrary substring reuse or partial-state
 reuse for Vision/DFlash/RAM-KV. The token budget is not a process RSS limit.
+The explicitly requested Coder390 trial adds `qwen3.8-27b/coder390-nvfp4-w4a4` and
+`qwen3.8-27b/coder390-nvfp4-w4a4-w8a8`, registering the two Coder390 single-file v3 containers
+through the closed v3 container registry (16-byte container ID, `metadata.name`, object count and
+tensor-format multiset; an unregistered container or a profile mismatch is rejected fail-closed).
+Both share the official NVFP4 mixed allocation (row-scaled FP8 attention/GDN, NVFP4 MLP for
+layers 0..55, row-scaled FP8 for 56..63, W8 MTP, Q4 draft head) and each weight object decodes
+through its own declared format. Their DFlash2 package is the independent-context K/V drafter
+variant (76 projected objects), projected and validated only: `--spec dflash` is rejected for
+these identities, and the 27B draft window remains at most seven. SM70 Text/None/MTP and Vision
+are admitted through the public `.ninfer` Engine route; TP4 is rejected. No GPQA is claimed for
+these containers.
 The explicitly requested remote extension targets four NVLink-connected V100-SXM2 16 GB cards,
 single-request TP4 Text/MTP on Qwen3.8-27B official NVFP4, QUASAR NVFP4 and native block-128
 FP8. QUASAR TP4 admits the default-off long-attention and fast-decode profiles; its four-card

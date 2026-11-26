@@ -1,7 +1,8 @@
 # Qwen3.8-27B artifact reference
 
 This reference defines the registered Qwen3.8-27B `.ninfer` storage contracts: the
-`qwen3.8-27b/nvfp4`, experimental `qwen3.8-27b/quasar-nvfp4`, native `qwen3.8-27b/fp8`
+`qwen3.8-27b/nvfp4`, experimental `qwen3.8-27b/quasar-nvfp4`, native `qwen3.8-27b/fp8`,
+experimental `qwen3.8-27b/coder390-nvfp4-w4a4` and `qwen3.8-27b/coder390-nvfp4-w4a4-w8a8`,
 and preserved `qwen3.8-27b/gguf-q4-k-m` identities, their object inventories,
 shapes, numeric formats, storage layouts, fused row order, aliases, fixed sources, and
 source-to-object transforms. The existing registered `qwen3.8-27b/groupwise-int` contract remains
@@ -191,6 +192,45 @@ measurements are separate evidence; neither proves BF16-equivalent model quality
 
 The fixed target facts below also apply to this checkpoint; Section 3's mixed FP8/NVFP4
 assignment describes the official `nvfp4` identity, not QUASAR.
+
+### 1.4 Coder390 NVFP4 mixed-precision trial artifacts
+
+The experimental identities `qwen3.8-27b/coder390-nvfp4-w4a4` and
+`qwen3.8-27b/coder390-nvfp4-w4a4-w8a8` register two single-file v3 Coder390 release
+containers, `qwen3.8-27b-coder390-w4a4-mtp-dflash2` (container ID
+`b7c88a4e31b84064916f0f4e675d3489`) and
+`qwen3.8-27b-coder390-w4a4-w8a8-mtp-dflash2` (container ID
+`0d236ca0a8c5482d91d85306e5c691cb`). Each container carries 1256 objects with the
+directory profile bf16×579, fp32×264, int32×1, nvfp4×112, fp8_e4m3fn_row_bf16×146,
+q4_g64_fp16×55, q5_g64_fp16×54, q6_g64_fp16×1, q8_g32_fp16×38, and six frontend
+resources (measured from the v3 directory header; the full payloads were not re-derived).
+
+The v3 directory lacks a weights-profile field, so the reader resolves these containers
+through the closed v3 container registry (container ID, `metadata.name`, and object
+profile), not by filename, object count, or a representative tensor's format. See the
+[registry contract](artifact-container.md#23-qwen38-upstream-v3-compatibility-registry).
+
+Both containers share the official `nvfp4` identity's Text-layer format allocation:
+attention and GDN projections are row-scaled FP8 (`FP8_E4M3FN_ROW_BF16S` /
+`row-scale-v1`), MLP gate/up and down are NVFP4 for layers `0..55` (112 fused parents
+with 112 paired FP32 activation divisors) and row-scaled FP8 for layers `56..63`, and the
+vocabulary endpoints and full output head are row-scaled FP8. MTP matrices retain W8, the
+optimized proposal head Q4, and the GDN fused A/B controls BF16. Each weight object carries
+its own declared format, and the target binder dispatches each logical projection to the
+decode entry of that object's own format (NVFP4, row-scaled FP8, groupwise integer, or W8);
+the dispatch introduces no new quantization, precision, or numerical change.
+
+The Coder390 DFlash2 package is the independent-context drafter variant: the context K/V
+are stored as independent 1024×5120 W8 projections (76 projected DFlash2 objects per
+container) rather than aliases of the QKV rows that the QUASAR/official alias packages
+execute. The package is projected and validated only; the engine does not execute that
+drafter variant, and `--spec dflash` is deterministically rejected for both identities.
+The MTP path is unchanged, and the 27B draft window remains at most seven.
+
+These identities admit SM70 Text/None/MTP and Vision through the public `.ninfer` Engine
+route; the Vision objects bind through the standard Vision binding. TP4 is rejected
+(no TP4 text-projection type exists for these profiles). Admission is not a quality
+claim: no GPQA or pass@1 is established for these containers.
 
 ## 2. Fixed target facts
 

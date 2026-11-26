@@ -295,23 +295,111 @@ std::uint64_t require_v3_unsigned(const Json& value, std::string_view label, boo
     return result;
 }
 
+// Closed registry of admitted qwen3.8-27b v3 containers. Each entry pins the 16-byte
+// container ID (file offset 16..31), the expected metadata.name, the expected object count and
+// tensor format multiset, the DFlash2 projected-object count, and the explicit
+// (model_id, weights_id) identity the container resolves to. A v3 container is admitted only
+// when its ID, metadata.name, object count and format multiset all match one entry: an
+// unregistered ID is rejected, and an ID that matches but whose profile has drifted is rejected
+// (fail-closed). This replaces the prior name-gate + QUASAR-constant binary check, which
+// silently mapped any non-QUASAR v3 container to the official nvfp4 identity.
+struct V3FormatProfile {
+    std::size_t bf16 = 0, fp32 = 0, int32 = 0, nvfp4 = 0, fp8_row = 0;
+    std::size_t q4_g64 = 0, q5_g64 = 0, q6_g64 = 0, q8_g32 = 0;
+    [[nodiscard]] bool operator==(const V3FormatProfile& other) const {
+        return std::tie(bf16, fp32, int32, nvfp4, fp8_row, q4_g64, q5_g64, q6_g64, q8_g32) ==
+               std::tie(other.bf16, other.fp32, other.int32, other.nvfp4, other.fp8_row,
+                        other.q4_g64, other.q5_g64, other.q6_g64, other.q8_g32);
+    }
+};
+
+struct V3ContainerEntry {
+    std::array<std::byte, 16> container_id{};
+    const char* metadata_name = "";
+    std::size_t object_count = 0;
+    V3FormatProfile formats;
+    std::size_t dflash2_objects = 0;
+    const char* model_id = "";
+    const char* weights_id = "";
+};
+
+// Object counts and tensor format multisets were measured from each container's v3 directory
+// header (first 4 MiB) on 2026-11-26; the full multi-giB payloads were not downloaded. The
+// QUASAR and official entries preserve the identities the reader already registered.
+// A plain C array (not std::array): with four nested-brace elements g++ over-elides
+// std::array's single-member initializer and misroutes the fields into the leading
+// std::array<std::byte,16> member. A C array keeps each element a plain aggregate.
+static const V3ContainerEntry kV3ContainerRegistry[4] = {
+    {
+        {std::byte{0x39}, std::byte{0xbe}, std::byte{0x22}, std::byte{0x99},
+         std::byte{0xc2}, std::byte{0xb9}, std::byte{0x45}, std::byte{0x12},
+         std::byte{0xab}, std::byte{0xd5}, std::byte{0x1f}, std::byte{0xfe},
+         std::byte{0x07}, std::byte{0x98}, std::byte{0x30}, std::byte{0xf2}},
+        "qwen3.8-27b", 1590,
+        V3FormatProfile{579, 608, 1, 256, 0, 55, 54, 1, 30},
+        66,
+        "qwen3.8-27b", "quasar-nvfp4",
+    },
+    {
+        {std::byte{0x19}, std::byte{0xc9}, std::byte{0xec}, std::byte{0x11},
+         std::byte{0x08}, std::byte{0x56}, std::byte{0x42}, std::byte{0xf1},
+         std::byte{0xbb}, std::byte{0xe3}, std::byte{0x40}, std::byte{0xcd},
+         std::byte{0x7c}, std::byte{0xf6}, std::byte{0xc2}, std::byte{0x07}},
+        "qwen3.8-27b", 1246,
+        V3FormatProfile{579, 264, 1, 112, 146, 55, 54, 1, 28},
+        66,
+        "qwen3.8-27b", "nvfp4",
+    },
+    {
+        {std::byte{0xb7}, std::byte{0xc8}, std::byte{0x8a}, std::byte{0x4e},
+         std::byte{0x31}, std::byte{0xb8}, std::byte{0x40}, std::byte{0x64},
+         std::byte{0x91}, std::byte{0x6f}, std::byte{0x0f}, std::byte{0x4e},
+         std::byte{0x67}, std::byte{0x5d}, std::byte{0x34}, std::byte{0x89}},
+        "qwen3.8-27b-coder390-w4a4-mtp-dflash2", 1256,
+        V3FormatProfile{579, 264, 1, 112, 146, 55, 54, 1, 38},
+        76,
+        "qwen3.8-27b", "coder390-nvfp4-w4a4",
+    },
+    {
+        {std::byte{0x0d}, std::byte{0x23}, std::byte{0x6c}, std::byte{0xa0},
+         std::byte{0xa8}, std::byte{0xc5}, std::byte{0x48}, std::byte{0x2d},
+         std::byte{0x91}, std::byte{0xd8}, std::byte{0x53}, std::byte{0x06},
+         std::byte{0xe5}, std::byte{0xc6}, std::byte{0x91}, std::byte{0xcb}},
+        "qwen3.8-27b-coder390-w4a4-w8a8-mtp-dflash2", 1256,
+        V3FormatProfile{579, 264, 1, 112, 146, 55, 54, 1, 38},
+        76,
+        "qwen3.8-27b", "coder390-nvfp4-w4a4-w8a8",
+    },
+};
+
 class Qwen38Nvfp4V3Adapter {
 public:
     Qwen38Nvfp4V3Adapter(const Json& directory, const MappedFile& file,
                          std::uint64_t payload_start)
         : directory_(directory), file_(file), payload_start_(payload_start) {
-        // v3 has no weights-profile field. Register this published QUASAR artifact by its
-        // container identity, never by its filename or a representative tensor's format.
-        constexpr std::array<std::byte, 16> quasar_id = {
-            std::byte{0x39}, std::byte{0xbe}, std::byte{0x22}, std::byte{0x99},
-            std::byte{0xc2}, std::byte{0xb9}, std::byte{0x45}, std::byte{0x12},
-            std::byte{0xab}, std::byte{0xd5}, std::byte{0x1f}, std::byte{0xfe},
-            std::byte{0x07}, std::byte{0x98}, std::byte{0x30}, std::byte{0xf2}};
-        quasar_ = std::equal(quasar_id.begin(), quasar_id.end(), file_.data() + 16);
+        // v3 has no weights-profile field. Admit the container only through the closed v3
+        // registry, keyed by its 16-byte container ID, never by filename or a representative
+        // tensor's format. An unregistered ID and any profile drift are rejected (fail-closed).
+        std::array<std::byte, 16> container_id{};
+        std::copy(file_.data() + 16, file_.data() + 32, container_id.begin());
+        const V3ContainerEntry* entry = nullptr;
+        for (const auto& candidate : kV3ContainerRegistry) {
+            if (std::equal(candidate.container_id.begin(), candidate.container_id.end(),
+                           container_id.begin())) {
+                entry = &candidate;
+                break;
+            }
+        }
+        if (entry == nullptr) {
+            throw ArtifactError("unregistered v3 container (未注册的 v3 容器): the 16-byte "
+                                "container ID is not in the v3 registry");
+        }
+        entry_ = entry;
         if (!directory_.is_object() || !directory_.contains("metadata") ||
             !directory_.at("metadata").is_object() ||
-            directory_.at("metadata").value("name", "") != "qwen3.8-27b") {
-            throw ArtifactError("NInfer v3 compatibility is limited to qwen3.8-27b");
+            directory_.at("metadata").value("name", "") != entry_->metadata_name) {
+            throw ArtifactError("v3 container profile does not match its registry entry "
+                                "(容器画像与注册条目不符): metadata.name");
         }
         if (!directory_.contains("files") || !directory_.at("files").is_array() ||
             directory_.at("files").size() != 1 ||
@@ -334,6 +422,17 @@ public:
             if (!objects_.emplace(id, &object).second) {
                 throw ArtifactError("duplicate v3 object id: " + id);
             }
+            if (object.value("kind", "") == "tensor") { count_tensor_format(object.at("format")); }
+        }
+        if (objects_.size() != entry_->object_count) {
+            throw ArtifactError("v3 container profile does not match its registry entry "
+                                "(容器画像与注册条目不符): object count " +
+                                std::to_string(objects_.size()) + " != " +
+                                std::to_string(entry_->object_count));
+        }
+        if (format_profile_ != entry_->formats) {
+            throw ArtifactError("v3 container profile does not match its registry entry "
+                                "(容器画像与注册条目不符): tensor format multiset");
         }
     }
 
@@ -452,7 +551,7 @@ public:
 
         constexpr std::size_t kStructuralObjects = 1012;
         const std::size_t expected = kStructuralObjects + nvfp4_projections +
-                                     (has_dflash2 ? 66 : 0);
+                                     (has_dflash2 ? entry_->dflash2_objects : 0);
         if (selected_.size() != expected) {
             throw ArtifactError("qwen3.8-27b v3 projection produced " +
                                 std::to_string(selected_.size()) + " objects; expected " +
@@ -517,8 +616,8 @@ public:
         }
         (*template_it)["bytes"] = template_bytes.size();
         V3CompatibilityDirectory result;
-        result.directory = {{"identity", {{"model_id", "qwen3.8-27b"},
-                                           {"weights_id", quasar_ ? "quasar-nvfp4" : "nvfp4"}}},
+        result.directory = {{"identity", {{"model_id", entry_->model_id},
+                                           {"weights_id", entry_->weights_id}}},
                             {"objects", std::move(objects)}};
         result.payload_overrides.emplace("frontend/chat_template.jinja", template_bytes);
         return result;
@@ -552,11 +651,27 @@ private:
             const std::string prefix = "dflash2/" + suffix;
             add(old_prefix + "attention/query_key_value",
                 {prefix + "attention/query", prefix + "attention/key", prefix + "attention/value"});
-            // Context K/V are aliases of the same QKV rows, not independent parameters.
-            for (const char* role : {"key", "value"}) {
-                if (binding_parts(prefix + "attention/context_" + role) !=
-                    binding_parts(prefix + "attention/" + role)) {
-                    throw ArtifactError(prefix + "attention/context_" + role + ": alias differs");
+            // The DFlash2 context K/V are either aliases of the same QKV rows (QUASAR/official:
+            // the alias architecture the engine executes) or independent 1024x5120 W8
+            // projections (Coder390: a drafter variant the engine only projects and validates).
+            const bool context_aliases =
+                binding_parts(prefix + "attention/context_key") ==
+                    binding_parts(prefix + "attention/key") &&
+                binding_parts(prefix + "attention/context_value") ==
+                    binding_parts(prefix + "attention/value");
+            if (context_aliases) {
+                // Alias architecture: context K/V are the same physical rows as the QKV split, so
+                // they add no objects; verify they are exact aliases.
+                for (const char* role : {"key", "value"}) {
+                    if (binding_parts(prefix + "attention/context_" + role) !=
+                        binding_parts(prefix + "attention/" + role)) {
+                        throw ArtifactError(prefix + "attention/context_" + role + ": alias differs");
+                    }
+                }
+            } else {
+                // Independent-context architecture: project the context K/V as their own objects.
+                for (const char* role : {"context_key", "context_value"}) {
+                    add(old_prefix + "attention/" + role, {prefix + "attention/" + role});
                 }
             }
             add(old_prefix + "mlp/gate_up", {prefix + "mlp/gate", prefix + "mlp/up"});
@@ -577,6 +692,31 @@ private:
         const auto found = objects_.find(id);
         if (found == objects_.end()) { throw ArtifactError("missing v3 object: " + std::string(id)); }
         return *found->second;
+    }
+
+    void count_tensor_format(const Json& format) {
+        const auto name = require_string(format, "v3 tensor format");
+        if (name == "bf16") {
+            ++format_profile_.bf16;
+        } else if (name == "fp32") {
+            ++format_profile_.fp32;
+        } else if (name == "int32") {
+            ++format_profile_.int32;
+        } else if (name == "nvfp4") {
+            ++format_profile_.nvfp4;
+        } else if (name == "fp8_e4m3fn_row_bf16") {
+            ++format_profile_.fp8_row;
+        } else if (name == "q4_g64_fp16") {
+            ++format_profile_.q4_g64;
+        } else if (name == "q5_g64_fp16") {
+            ++format_profile_.q5_g64;
+        } else if (name == "q6_g64_fp16") {
+            ++format_profile_.q6_g64;
+        } else if (name == "q8_g32_fp16") {
+            ++format_profile_.q8_g32;
+        } else {
+            throw ArtifactError("unrecognized v3 tensor format: " + name);
+        }
     }
 
     std::vector<Json> binding_parts(const std::string& logical) const {
@@ -728,7 +868,8 @@ private:
     const Json& directory_;
     const MappedFile& file_;
     std::uint64_t payload_start_;
-    bool quasar_ = false;
+    const V3ContainerEntry* entry_ = nullptr;
+    V3FormatProfile format_profile_;
     std::map<std::string, const Json*, std::less<>> objects_;
     std::map<std::string, const Json*, std::less<>> selected_;
     std::map<std::string, std::string, std::less<>> physical_names_;

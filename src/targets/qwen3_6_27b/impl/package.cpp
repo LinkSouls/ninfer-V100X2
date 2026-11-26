@@ -105,6 +105,13 @@ Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentit
     if (identity.model_id == qwen3_8_model_id && identity.weights_id == "gguf-q4-k-m") {
         return WeightsProfile::Qwen38GgmlK;
     }
+    if (identity.model_id == qwen3_8_model_id && identity.weights_id == "coder390-nvfp4-w4a4") {
+        return WeightsProfile::Qwen38Coder390Nvfp4W4A4;
+    }
+    if (identity.model_id == qwen3_8_model_id &&
+        identity.weights_id == "coder390-nvfp4-w4a4-w8a8") {
+        return WeightsProfile::Qwen38Coder390Nvfp4W4A4W8A8;
+    }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' is not supported by target '" + std::string(target_key) + "'");
 }
