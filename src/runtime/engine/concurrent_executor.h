@@ -1009,7 +1009,7 @@ private:
             const auto step_started        = Clock::now();
             const PrefillStepResult first = instance_.program->start_prefill_lane(
                 lane, std::move(request->prompt), std::move(selected_plan), transient,
-                &request->output);
+                &request->output, request->cancelled);
             if (!first.complete && !prefill_lanes_[lane]) {
                 throw std::logic_error("partial prefill did not retain its execution owner");
             }

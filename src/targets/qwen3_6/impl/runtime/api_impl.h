@@ -167,9 +167,10 @@ runtime::PrefillStepResult
 Program<Variant>::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt,
                                      RequestPlan<Variant>&& plan,
                                      runtime::TransientRegion transient,
-                                     const OutputSession* output_session) {
+                                     const OutputSession* output_session,
+                                     const std::atomic<bool>& cancelled) {
     return impl_->start_prefill_lane(lane, PreparedPromptAccess::take(std::move(prompt)),
-                                     std::move(plan), transient, output_session);
+                                     std::move(plan), transient, output_session, cancelled);
 }
 
 template <>

@@ -109,6 +109,16 @@ struct DiskKVStats {
 
 // One on-disk KV page store. All public operations are thread-safe (a single internal lock);
 // the engine uses one writer thread for demotion and the plan thread for reads.
+//
+// The data file is opened with O_DIRECT: every data read/write bypasses the kernel page cache,
+// so the (multi-giB) store never grows the process cgroup's reclaimable file pages. All data I/O
+// is whole-slot and 4 KiB aligned (offset, length, buffer): a slot is one contiguous 4 KiB
+// multiple of the file (48-byte self-describing header + payload + zero pad), so a slot is moved
+// in a single large aligned transfer. The meta and index files stay buffered with atomic
+// replace; data writes are never fsynced (the tier is a content-identity/CRC-guarded cache: a
+// torn slot is a read miss, never corruption). When the data file cannot be opened with O_DIRECT
+// (filesystem without direct I/O), `open` fails with a distinct reason and the tier starts
+// disabled; there is no silent buffered fallback.
 class DiskKVStore {
 public:
     struct OpenStatus {
@@ -121,7 +131,9 @@ public:
     // under (the engine passes its KvCacheStorage raw value); a store created under a different
     // format is rejected at open with a clear reason. `max_payload_bytes` sizes the slots (a
     // multiple of 4 KiB, header included); `capacity_bytes` bounds the data file, slot-aligned
-    // downward.
+    // downward. The data file is opened with O_DIRECT; when the filesystem does not support
+    // direct I/O the open fails (with a reason naming O_DIRECT) and the caller starts the tier
+    // disabled -- there is no buffered fallback.
     [[nodiscard]] static OpenStatus
     open(const std::filesystem::path& dir, std::uint32_t kv_format, std::size_t max_payload_bytes,
          std::size_t capacity_bytes, std::unique_ptr<DiskKVStore>& out);
@@ -142,6 +154,12 @@ public:
     // untouched, and foreign bytes are never returned. A successful read refreshes the slot's
     // recency stamp.
     bool read(const DiskKVIdentity& identity, std::span<std::byte> out);
+    // Pre-announces a resident identity's slot file range as a forthcoming sequential read
+    // (posix_fadvise WILLNEED over the whole slot), so a chunked restore read keeps sequential
+    // device ordering even though direct I/O disables kernel readahead. Advisory only (a no-op
+    // on kernels where direct reads bypass the page cache); no state changes, no-op for a
+    // missing identity.
+    void advise_read(const DiskKVIdentity& identity) const;
 
     [[nodiscard]] bool contains(const DiskKVIdentity& identity) const;
     // Refreshes the recency stamp of a resident identity (in-memory; it persists with the next

@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -236,15 +238,28 @@ bool serialize_slot_header(const detail::DiskKvSlotHeader& header, std::string& 
     return out.size() == kDiskKvHeaderBytes;
 }
 
-bool parse_slot_header(const std::string& in, detail::DiskKvSlotHeader& out) {
-    if (in.size() != kDiskKvHeaderBytes) { return false; }
-    std::size_t offset = 0;
-    if (!get_u32(in, offset, out.magic) || !get_u64(in, offset, out.lo) ||
-        !get_u64(in, offset, out.hi) || !get_u64(in, offset, out.tag) ||
-        !get_u32(in, offset, out.frontier) || !get_u32(in, offset, out.crc) ||
-        !get_u64(in, offset, out.last_used) || !get_u32(in, offset, out.payload_len)) {
-        return false;
-    }
+// O_DIRECT path: the header is parsed straight out of the aligned whole-slot staging buffer.
+bool parse_slot_header_span(std::span<const std::byte> in, detail::DiskKvSlotHeader& out) {
+    if (in.size() < kDiskKvHeaderBytes) { return false; }
+    const auto* p = in.data();
+    auto u32 = [&p](std::size_t off) {
+        std::uint32_t v;
+        std::memcpy(&v, p + off, 4);
+        return NINFER_DISK_KV_SWAP32(v);
+    };
+    auto u64 = [&p](std::size_t off) {
+        std::uint64_t v;
+        std::memcpy(&v, p + off, 8);
+        return NINFER_DISK_KV_SWAP64(v);
+    };
+    out.magic       = u32(0);
+    out.lo          = u64(4);
+    out.hi          = u64(12);
+    out.tag         = u64(20);
+    out.frontier    = u32(28);
+    out.crc         = u32(32);
+    out.last_used   = u64(36);
+    out.payload_len = u32(44);
     return true;
 }
 
@@ -265,6 +280,12 @@ struct DiskKVStore::Impl {
     std::size_t slot_count       = 0;
     std::size_t payload_capacity = 0;
     std::size_t capacity_bytes   = 0;
+    // Whole-slot O_DIRECT staging: one 4 KiB-aligned buffer of slot_size bytes. Every data read
+    // and write moves a full slot in a single aligned transfer (header + payload + zero pad), so
+    // offset, length, and buffer all satisfy the direct-I/O alignment contract, and the store
+    // never touches the kernel page cache. All data I/O runs under `mutex`, so one buffer serves
+    // every path (read, write, index rebuild, GDN sub-store included).
+    std::byte* io_buf = nullptr;
 
     std::mutex mutex;
     std::string last_error;
@@ -343,27 +364,25 @@ struct DiskKVStore::Impl {
         slot_identity.assign(slot_count, DiskKVIdentity{});
         slot_in_use.assign(slot_count, false);
         free_slots.clear();
-        std::vector<std::byte> payload(payload_capacity);
         std::uint64_t max_last_used = 0;
         for (std::size_t slot = 0; slot < slot_count; ++slot) {
             const std::uint64_t base = slot * slot_size;
-            std::string header_buf(kDiskKvHeaderBytes, '\0');
-            if (::pread(data_fd, header_buf.data(), header_buf.size(), static_cast<off_t>(base)) !=
-                static_cast<ssize_t>(header_buf.size())) {
+            // Whole-slot aligned read (O_DIRECT): one transfer brings the header and the
+            // payload into the staging buffer; the CRC runs over the staged payload.
+            if (::pread(data_fd, io_buf, static_cast<std::size_t>(slot_size), static_cast<off_t>(base)) !=
+                static_cast<ssize_t>(slot_size)) {
                 continue;
             }
             detail::DiskKvSlotHeader head;
-            if (!parse_slot_header(header_buf, head)) { continue; }
+            if (!parse_slot_header_span(std::span<const std::byte>(io_buf, kDiskKvHeaderBytes), head)) {
+                continue;
+            }
             if (head.magic != detail::kDiskKvSlotMagic) { continue; }
             const DiskKVIdentity identity{head.lo, head.hi, head.tag, head.frontier};
             if (identity.empty() || head.payload_len > payload_capacity) { continue; }
-            std::size_t payload_len = head.payload_len;
-            if (payload_len > 0 &&
-                ::pread(data_fd, payload.data(), payload_len, static_cast<off_t>(base + kDiskKvHeaderBytes)) !=
-                    static_cast<ssize_t>(payload_len)) {
+            if (detail::disk_kv_crc32c(io_buf + kDiskKvHeaderBytes, head.payload_len) != head.crc) {
                 continue;
             }
-            if (detail::disk_kv_crc32c(payload.data(), payload_len) != head.crc) { continue; }
             // Recency stamps are unique in a healthy store; out-of-band damage can leave ties,
             // so bump the later slot past the earlier one (monotonicity is the invariant).
             std::uint64_t last_used = head.last_used;
@@ -412,6 +431,7 @@ DiskKVStore::~DiskKVStore() {
         (void)impl_->flush_index_locked();
     }
     if (impl_->data_fd >= 0) { ::close(impl_->data_fd); }
+    if (impl_->io_buf != nullptr) { ::free(impl_->io_buf); }
 }
 
 DiskKVStore::OpenStatus
@@ -474,8 +494,19 @@ DiskKVStore::open(const std::filesystem::path& dir, std::uint32_t kv_format,
                         "; remove the store directory or match the payload class");
         }
         const bool adopt_capacity = meta.slot_count != slot_count;
-        impl->data_fd = ::open(impl->data_path.c_str(), O_RDWR);
-        if (impl->data_fd < 0) { return fail("cannot open disk KV data file: " + impl->data_path); }
+        // O_DIRECT is the tier's memory contract (no page-cache residency for the data file);
+        // there is deliberately no buffered fallback -- a filesystem without direct I/O starts
+        // the tier disabled with an observable reason.
+        impl->data_fd = ::open(impl->data_path.c_str(), O_RDWR | O_DIRECT);
+        if (impl->data_fd < 0) {
+            return fail("cannot open disk KV data file with O_DIRECT (direct I/O unsupported on "
+                        "this filesystem), tier disabled: " + impl->data_path);
+        }
+        if (::posix_memalign(reinterpret_cast<void**>(&impl->io_buf), 4096, impl->slot_size) != 0) {
+            ::close(impl->data_fd);
+            impl->data_fd = -1;
+            return fail("cannot allocate the disk KV aligned I/O buffer");
+        }
         if (adopt_capacity) {
             // Capacity changed since the store was written: adopt it. Expanding sparse-extends the
             // data file (the new region reads as zero => empty slot headers); shrinking truncates
@@ -506,8 +537,17 @@ DiskKVStore::open(const std::filesystem::path& dir, std::uint32_t kv_format,
             }
         }
     } else {
-        impl->data_fd = ::open(impl->data_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
-        if (impl->data_fd < 0) { return fail("cannot create disk KV data file: " + impl->data_path); }
+        impl->data_fd = ::open(impl->data_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_DIRECT, 0644);
+        if (impl->data_fd < 0) {
+            return fail("cannot create disk KV data file with O_DIRECT (direct I/O unsupported on "
+                        "this filesystem), tier disabled: " + impl->data_path);
+        }
+        if (::posix_memalign(reinterpret_cast<void**>(&impl->io_buf), 4096, impl->slot_size) != 0) {
+            ::close(impl->data_fd);
+            impl->data_fd = -1;
+            (void)::unlink(impl->data_path.c_str());
+            return fail("cannot allocate the disk KV aligned I/O buffer");
+        }
         if (::ftruncate(impl->data_fd, static_cast<off_t>(impl->capacity_bytes)) != 0) {
             ::close(impl->data_fd);
             impl->data_fd = -1;
@@ -580,19 +620,18 @@ bool DiskKVStore::write(const DiskKVIdentity& identity, std::span<const std::byt
         return false;
     }
     const std::uint64_t base = static_cast<std::uint64_t>(slot) * impl_->slot_size;
-    if (::pwrite(impl_->data_fd, header_buf.data(), header_buf.size(), static_cast<off_t>(base)) !=
-        static_cast<ssize_t>(header_buf.size())) {
+    // Whole-slot aligned write (O_DIRECT): header + payload + zero pad staged in the aligned
+    // buffer, moved in one transfer. No fsync: the tier is a content-identity/CRC-guarded
+    // cache, a torn slot is a read miss (the restore path falls back to recompute), and the
+    // meta/index files keep the buffered + fsync + atomic-replace durability.
+    std::memset(impl_->io_buf, 0, impl_->slot_size);
+    std::memcpy(impl_->io_buf, header_buf.data(), header_buf.size());
+    if (data.size() > 0) { std::memcpy(impl_->io_buf + kDiskKvHeaderBytes, data.data(), data.size()); }
+    if (::pwrite(impl_->data_fd, impl_->io_buf, static_cast<std::size_t>(impl_->slot_size),
+                 static_cast<off_t>(base)) != static_cast<ssize_t>(impl_->slot_size)) {
         impl_->free_slot(slot);
         ++impl_->stats.write_failures;
-        impl_->last_error = "disk KV header write failed";
-        return false;
-    }
-    if (data.size() > 0 &&
-        ::pwrite(impl_->data_fd, data.data(), data.size(),
-                 static_cast<off_t>(base + kDiskKvHeaderBytes)) != static_cast<ssize_t>(data.size())) {
-        impl_->free_slot(slot);
-        ++impl_->stats.write_failures;
-        impl_->last_error = "disk KV payload write failed";
+        impl_->last_error = "disk KV slot write failed";
         return false;
     }
     impl_->move_lru(slot, impl_->stamp);
@@ -615,17 +654,19 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
     }
     const std::uint32_t slot = existing->second.slot;
     const std::uint64_t base = static_cast<std::uint64_t>(slot) * impl_->slot_size;
-    std::string header_buf(kDiskKvHeaderBytes, '\0');
-    if (::pread(impl_->data_fd, header_buf.data(), header_buf.size(), static_cast<off_t>(base)) !=
-        static_cast<ssize_t>(header_buf.size())) {
+    // Whole-slot aligned read (O_DIRECT): one transfer brings the header and the full payload
+    // range into the staging buffer; the caller's (unaligned) span is filled by copy.
+    if (::pread(impl_->data_fd, impl_->io_buf, static_cast<std::size_t>(impl_->slot_size),
+                static_cast<off_t>(base)) != static_cast<ssize_t>(impl_->slot_size)) {
         impl_->free_slot(slot);
         (void)impl_->flush_index_locked();
         ++impl_->stats.read_failures;
-        impl_->last_error = "disk KV header read failed";
+        impl_->last_error = "disk KV slot read failed";
         return false;
     }
     detail::DiskKvSlotHeader head;
-    if (!parse_slot_header(header_buf, head) || head.magic != detail::kDiskKvSlotMagic ||
+    if (!parse_slot_header_span(std::span<const std::byte>(impl_->io_buf, kDiskKvHeaderBytes), head) ||
+        head.magic != detail::kDiskKvSlotMagic ||
         head.lo != identity.lo || head.hi != identity.hi || head.tag != identity.tag ||
         head.frontier != identity.frontier) {
         // Torn header or foreign content: report as missing, drop only this slot, keep every
@@ -645,16 +686,8 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
         return false;
     }
     const std::size_t payload_len = head.payload_len;
-    if (payload_len > 0 &&
-        ::pread(impl_->data_fd, out.data(), payload_len,
-                static_cast<off_t>(base + kDiskKvHeaderBytes)) != static_cast<ssize_t>(payload_len)) {
-        impl_->free_slot(slot);
-        (void)impl_->flush_index_locked();
-        ++impl_->stats.read_failures;
-        impl_->last_error = "disk KV payload read failed";
-        return false;
-    }
-    if (detail::disk_kv_crc32c(out.data(), payload_len) != head.crc) {
+    const auto* payload = impl_->io_buf + kDiskKvHeaderBytes;
+    if (detail::disk_kv_crc32c(payload, payload_len) != head.crc) {
         impl_->free_slot(slot);
         (void)impl_->flush_index_locked();
         ++impl_->stats.read_failures;
@@ -662,6 +695,7 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
         impl_->last_error = "disk KV payload CRC mismatch";
         return false;
     }
+    std::memcpy(out.data(), payload, payload_len);
     // A successful read refreshes the recency stamp (in-memory; it persists with the next index
     // flush, and the rebuild path falls back to the slot's persisted stamp).
     ++impl_->stamp;
@@ -670,6 +704,18 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
     ++impl_->stats.reads;
     impl_->stats.bytes_read += payload_len;
     return true;
+}
+
+void DiskKVStore::advise_read(const DiskKVIdentity& identity) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto existing = impl_->index.find(identity);
+    if (existing == impl_->index.end()) { return; }
+    const std::uint64_t base = static_cast<std::uint64_t>(existing->second.slot) * impl_->slot_size;
+    // Advisory pre-announce of the whole slot range. With O_DIRECT the kernel page cache is
+    // bypassed, so this is a no-op on current Linux; it keeps the sequential intent explicit and
+    // effective if the store is ever opened on a direct-I/O path with kernel-assisted readahead.
+    (void)::posix_fadvise(impl_->data_fd, static_cast<off_t>(base),
+                          static_cast<off_t>(impl_->slot_size), POSIX_FADV_WILLNEED);
 }
 
 bool DiskKVStore::contains(const DiskKVIdentity& identity) const {

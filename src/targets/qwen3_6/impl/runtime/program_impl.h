@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
@@ -606,6 +607,13 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in,
                                                       prefix_checkpoint_bytes(),
                                                       plan.disk_kv_tier.capacity_bytes, disk_gdn_store);
             (void)gdn_status; // best-effort: a failure here leaves disk_gdn_store null.
+        } else {
+            // The tier was requested but its data file could not be opened (e.g. O_DIRECT
+            // unsupported on the target filesystem). It stays disabled with an observable reason
+            // (disk_tier_stats().disable_reason) -- never a silent buffered fallback, which would
+            // restore the page-cache residency this tier is meant to avoid.
+            disk_kv_disable_reason = status.error;
+            std::fprintf(stderr, "NINFER_DISK_KV: tier disabled at open: %s\n", status.error.c_str());
         }
     }
 }
@@ -699,7 +707,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                                                                PreparedPromptData&& prompt,
                                                                RequestPlan&& plan,
                                                                runtime::TransientRegion transient,
-                                                               const qwen3_6::OutputSession* output_session) {
+                                                               const qwen3_6::OutputSession* output_session,
+                                                               const std::atomic<bool>& cancelled) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     SequenceState& sequence = sequences[lane];
     RequestControl& request = requests[lane];
@@ -742,7 +751,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     if (request_plan.archived_prefix) {
         std::vector<DiskChunkImage> disk_images;
         if (load_disk_restore_images(*request_plan.archived_prefix, request_plan.reuse_base,
-                                     disk_images)) {
+                                     disk_images, cancelled)) {
             const auto& spec = *request_plan.archived_prefix;
             const auto spec_index = std::find_if(spec.checkpoints.begin(), spec.checkpoints.end(),
                 [base = request_plan.reuse_base](const auto& c) { return c.frontier == base; });
@@ -756,7 +765,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                 std::vector<std::byte> gdn_image;
                 if (load_disk_gdn_endpoint(
                         disk_gdn_endpoint_identity(archive.ledger.data(), archive.ledger.size()),
-                        gdn_image)) {
+                        gdn_image, cancelled)) {
                     auto image = std::shared_ptr<std::byte[]>(new std::byte[gdn_image.size()]);
                     std::copy(gdn_image.begin(), gdn_image.end(), image.get());
                     checkpoint.image = std::move(image);
@@ -764,7 +773,10 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                 } else {
                     // The GDN endpoint was unavailable (missing, torn, CRC/identity mismatch): fall
                     // back to a full recompute so the request still completes; the store dropped
-                    // only the failed slot, every other disk identity stays intact.
+                    // only the failed slot, every other disk identity stays intact. A CANCELLED
+                    // request gets no recompute: return a zero-progress step and let the executor
+                    // complete it as cancelled (the lane is released there).
+                    if (cancelled.load(std::memory_order_acquire)) { return runtime::PrefillStepResult{}; }
                     ++disk_kv_restore_failures;
                     request_plan.archived_prefix.reset();
                     request_plan.reuse      = ReusePath::FullReset;
@@ -787,7 +799,11 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             // 3.4: a demoted chunk was unavailable (missing, torn, CRC/identity mismatch, or the
             // demotion write not yet complete). Fall back to a full recompute so the request
             // still completes; the store dropped only the failed slot, every other disk identity
-            // stays intact and restorable.
+            // stays intact and restorable. A CANCELLED request gets no recompute: return a
+            // zero-progress step and let the executor complete it as cancelled (the lane is
+            // released there) -- this is also what bounds a wedged disk read to one in-flight
+            // slot: no further chunk reads are issued once cancellation is observed.
+            if (cancelled.load(std::memory_order_acquire)) { return runtime::PrefillStepResult{}; }
             ++disk_kv_restore_failures;
             request_plan.archived_prefix.reset();
             request_plan.reuse      = ReusePath::FullReset;
@@ -1775,9 +1791,13 @@ void ProgramImplCore::reap_disk_demotions() {
 // store. `out` aligns with archive.chunks (host-resident chunks get an empty image). Returns
 // false when any read fails (missing identity, torn slot, CRC or identity mismatch); the store
 // drops only the failed slot, every other disk identity stays intact, and the caller falls back
-// to a full recompute.
+// to a full recompute. `cancelled` is the caller's lane-level cancellation flag (set by the
+// serving thread); it is polled before every chunk read, so a cancelled request stops issuing
+// disk reads at the next chunk boundary instead of walking the whole archive (the in-flight read
+// stays bounded to one slot transfer, and no further reads are issued after it).
 bool ProgramImplCore::load_disk_restore_images(const ArchivedPrefix& archive, std::uint32_t base,
-                                               std::vector<DiskChunkImage>& out) {
+                                               std::vector<DiskChunkImage>& out,
+                                               const std::atomic<bool>& cancelled) {
     out.assign(archive.chunks.size(), DiskChunkImage{});
     if (disk_kv_store == nullptr) { return true; }
     const auto pages = prefix_page_count(base);
@@ -1785,12 +1805,17 @@ bool ProgramImplCore::load_disk_restore_images(const ArchivedPrefix& archive, st
         const auto& chunk = archive.chunks[index];
         if (chunk->first_page >= pages) { break; }
         if (!chunk->demoted.load(std::memory_order_relaxed)) { continue; }
+        // Cancellation probe at the chunk boundary: a cancelled request stops issuing further
+        // reads here; the caller aborts the prefill lane (no recompute) and the executor
+        // completes the request as cancelled.
+        if (cancelled.load(std::memory_order_acquire)) { return false; }
         // The disk payload is the FULL chunk (demotion granularity); the restore import below
         // slices the covered page prefix out of it, exactly as it does for host images.
         const std::size_t expected = 4 + std::size_t(device_count) *
             (8 + std::size_t(chunk->pages) * disk_kv_text_page_bytes +
              std::size_t(chunk->backend_pages) * disk_kv_backend_page_bytes);
         std::vector<std::byte> buffer(expected);
+        disk_kv_store->advise_read(chunk->disk_identity);
         if (!disk_kv_store->read(chunk->disk_identity, buffer)) {
             return false;
         }
@@ -1849,11 +1874,15 @@ DiskKVIdentity ProgramImplCore::disk_gdn_endpoint_identity(const TokenId* ledger
 // Reads the GDN endpoint state image recorded under `identity` (exactly prefix_checkpoint_bytes()
 // bytes: every rank's linear-attention slot followed by rank 0's tail hidden) back from the
 // separate GDN store into `out`. Returns false when the GDN store is unavailable or the read
-// fails; the store drops only the failed slot while every other identity stays intact.
+// fails; the store drops only the failed slot while every other identity stays intact. `cancelled`
+// is polled before the read so a cancelled request issues no GDN disk read at all.
 bool ProgramImplCore::load_disk_gdn_endpoint(const DiskKVIdentity& identity,
-                                             std::vector<std::byte>& out) {
+                                             std::vector<std::byte>& out,
+                                             const std::atomic<bool>& cancelled) {
     if (disk_gdn_store == nullptr) { return false; }
+    if (cancelled.load(std::memory_order_acquire)) { return false; }
     out.assign(prefix_checkpoint_bytes(), std::byte{});
+    disk_gdn_store->advise_read(identity);
     return disk_gdn_store->read(identity, std::span(out));
 }
 
@@ -4265,7 +4294,10 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
 
 DiskTierStats ProgramImplCore::disk_tier_stats() const noexcept {
     DiskTierStats out;
-    if (disk_kv_store == nullptr) { return out; } // tier disabled: enabled stays false, counters 0
+    if (disk_kv_store == nullptr) {
+        out.disable_reason = disk_kv_disable_reason; // empty: tier never requested
+        return out; // tier disabled: enabled stays false, counters 0
+    }
     const auto s = disk_kv_store->stats();
     out.enabled             = true;
     out.capacity_bytes      = disk_kv_store->capacity_bytes();

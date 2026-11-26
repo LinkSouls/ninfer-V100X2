@@ -356,8 +356,8 @@ public:
                                                                 PreparedPromptData&& prompt,
                                                                 RequestPlan&& plan,
                                                                 runtime::TransientRegion transient,
-                                                                const qwen3_6::OutputSession* output_session =
-                                                                    nullptr);
+                                                                const qwen3_6::OutputSession* output_session,
+                                                                const std::atomic<bool>& cancelled);
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
@@ -519,6 +519,10 @@ public:
     // unchanged and pre-existing KV directories stay openable. Null when the tier is off or the
     // open failed; a missing GDN store simply disables cold restore (full recompute fallback).
     std::unique_ptr<DiskKVStore> disk_gdn_store;
+    // Non-empty when a requested disk tier failed to open (for example O_DIRECT unsupported on
+    // the target filesystem): the tier runs disabled and the reason is observable through
+    // disk_tier_stats(). Empty when the tier is enabled or was never requested.
+    std::string disk_kv_disable_reason;
     // Per-page payload bytes of the text and backend (MTP) pools, fixed at construction; they size
     // the disk slots and the restore read buffers for a chunk's exact page count.
     std::size_t disk_kv_text_page_bytes = 0;
@@ -555,7 +559,8 @@ public:
     // `out` (aligned with archive.chunks; host chunks get an empty image). Returns false when any
     // read fails; the failed slot is dropped by the store while every other identity is kept.
     bool load_disk_restore_images(const ArchivedPrefix& archive, std::uint32_t base,
-                                  std::vector<DiskChunkImage>& out);
+                                  std::vector<DiskChunkImage>& out,
+                                  const std::atomic<bool>& cancelled);
     // Cross-restart cold restore. Re-derives the KV chunk identity chain from a re-issued token
     // ledger (the same chunking and rolling digest as archive_prefix) and returns the farthest
     // page-tail frontier (in pages) at which every chunk is present in `store` under the
@@ -580,7 +585,8 @@ public:
     DiskKVIdentity disk_gdn_endpoint_identity(const TokenId* ledger, std::size_t n_tokens) const;
     // Reads the GDN endpoint state image recorded under `identity` (prefix_checkpoint_bytes()
     // bytes) into `out`. Returns false when the read fails; the store drops only the failed slot.
-    bool load_disk_gdn_endpoint(const DiskKVIdentity& identity, std::vector<std::byte>& out);
+    bool load_disk_gdn_endpoint(const DiskKVIdentity& identity, std::vector<std::byte>& out,
+                            const std::atomic<bool>& cancelled);
     // Cross-restart cold restore spec: a synthetic ArchivedPrefix whose chunks are re-derived from
     // the re-issued token ledger (the same chunking/digest as archive_prefix, all marked demoted so
     // the restore path reads them from the disk store) and whose single checkpoint (at `n_tokens`)

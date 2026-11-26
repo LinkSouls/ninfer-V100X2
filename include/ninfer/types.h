@@ -676,6 +676,9 @@ struct MemorySummary {
 // the event counters are monotonic for the open store's lifetime.
 struct DiskTierStats {
     bool enabled          = false;
+    // Non-empty when the tier requested at startup is disabled (for example the data file could
+    // not be opened with O_DIRECT on a filesystem without direct I/O). Empty when enabled.
+    std::string disable_reason;
     std::size_t capacity_bytes = 0;
     std::size_t used_bytes     = 0;
     std::size_t active_pages   = 0;

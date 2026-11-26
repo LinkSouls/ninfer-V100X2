@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -188,6 +189,11 @@ public:
         return backend;
     }
 
+    // The scripted fake has no per-lane MTP desync state, so every lane is always decode-ready.
+    // (The real Program models a desynced lane; the fake only needs to satisfy the interface the
+    // executor's isolate-not-ready gate calls on an MTP instance.)
+    [[nodiscard]] bool mtp_lane_decode_ready(std::uint32_t) const noexcept { return true; }
+
     std::function<double(const ninfer::PreparationControl&)> media_preparation;
     double prepare_media(q36::PreparedPrompt&, const ninfer::PreparationControl& control) const {
         return media_preparation ? media_preparation(control) : 0.0;
@@ -228,7 +234,8 @@ public:
 
     rt::PrefillStepResult start_prefill_lane(std::uint32_t lane, q36::PreparedPrompt&& prompt,
                                              ScriptedPlan&& plan, rt::TransientRegion,
-                                             const q36::OutputSession* = nullptr) {
+                                             const q36::OutputSession*,
+                                             const std::atomic<bool>& = {}) {
         if (queued_.empty()) { throw std::logic_error("scripted program has no remaining script"); }
         Lane& state     = lanes_[lane];
         state.script    = std::move(queued_.front());
