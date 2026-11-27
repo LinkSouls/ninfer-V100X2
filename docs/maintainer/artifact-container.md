@@ -123,6 +123,14 @@ containers mix the same format families. Each v3 weight object therefore carries
 format, and the target binder dispatches each logical projection by that object's format to the
 matching decode entry rather than assuming one format class per identity.
 
+The 27B frontend is a family-canonical resource. The v3 adapter pins the engine's canonical
+reasoning-effort chat template (sha256 `c3cf9e34…1041`) for every 27B v3 container; a container's
+own `chat_template.jinja` resource and `tokenizer_config.json.chat_template` field are provenance,
+not frontend input. QUASAR and official NVFP4 carry that same canonical template, so pinning is
+byte-identical for them, while a community container with a drifted template (e.g. Coder390's
+developer/tool/continuation superset) is admitted without extending the closed two-template
+frontend contract.
+
 The v3 DFlash2 component admits two drafter architectures. The alias architecture (QUASAR v3 and
 official NVFP4) makes the context K/V exact aliases of the QKV rows, projects 66 DFlash2 objects,
 and is the architecture the engine executes. The independent-context architecture (both Coder390

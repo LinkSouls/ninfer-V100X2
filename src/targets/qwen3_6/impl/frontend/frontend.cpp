@@ -197,16 +197,10 @@ void validate_tokenizer_config(const FrontendResources& resources) {
         throw std::invalid_argument(
             "tokenizer_config.json does not use the official <|endoftext|> pad token");
     }
-    if (!tokenizer_config.contains("chat_template") ||
-        !tokenizer_config.at("chat_template").is_string()) {
-        throw std::invalid_argument(
-            "tokenizer_config.json.chat_template must contain the loaded chat template");
-    }
-    if (tokenizer_config.at("chat_template").get_ref<const std::string&>() !=
-        resources.chat_template_jinja) {
-        throw std::invalid_argument(
-            "tokenizer_config.json.chat_template does not match frontend/chat_template.jinja");
-    }
+    // The chat template is engine-pinned (the family-canonical reasoning-effort template), so the
+    // container's tokenizer_config.json "chat_template" field is provenance, not a frontend input;
+    // a community converter that omits it (e.g. Coder390) is still admitted. The tokenizer
+    // semantics above remain validated.
 }
 
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources) {

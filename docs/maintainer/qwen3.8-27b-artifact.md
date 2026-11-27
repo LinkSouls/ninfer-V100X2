@@ -220,6 +220,13 @@ its own declared format, and the target binder dispatches each logical projectio
 decode entry of that object's own format (NVFP4, row-scaled FP8, groupwise integer, or W8);
 the dispatch introduces no new quantization, precision, or numerical change.
 
+The Coder390 converter ships a drifted chat template (a developer/tool/continuation superset of
+the family template) and omits the `chat_template` field from `tokenizer_config.json`. The 27B
+frontend is a family-canonical resource, so the v3 adapter pins the engine's canonical
+reasoning-effort template and treats the container's template as provenance only; these
+identities render prompts through the same closed two-template frontend as QUASAR and official
+NVFP4.
+
 The Coder390 DFlash2 package is the independent-context drafter variant: the context K/V
 are stored as independent 1024×5120 W8 projections (76 projected DFlash2 objects per
 container) rather than aliases of the QKV rows that the QUASAR/official alias packages

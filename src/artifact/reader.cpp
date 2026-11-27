@@ -1,4 +1,5 @@
 #include "artifact/reader.h"
+#include "artifact/qwen38_canonical_chat_template.inc"
 
 #include <nlohmann/json.hpp>
 
@@ -840,29 +841,16 @@ private:
         return {file_.data() + begin, static_cast<std::size_t>(bytes)};
     }
 
+    // The 27B frontend is a family-canonical resource. Pin the engine's canonical reasoning-effort
+    // template for every 27B v3 container so the frontend contract stays closed to the two
+    // supported semantics; a community container's drifted template (e.g. Coder390's
+    // developer/tool/continuation superset) is provenance, not an admission of a new frontend.
+    // QUASAR / official NVFP4 carry this same canonical template, so pinning it is byte-identical
+    // for them. The container's own chat_template.jinja is not read.
     std::vector<std::byte> embedded_chat_template() const {
-        const auto& components = directory_.at("components");
-        const auto id = require_string(
-            components.at("text").at("resources").at("tokenizer_config.json"),
-            "tokenizer_config.json resource");
-        const auto& physical = object(id);
-        const auto offset = require_v3_unsigned(physical.at("offset"), "v3 object offset", false);
-        const auto size = require_v3_unsigned(physical.at("bytes"), "v3 object bytes", true);
-        const auto begin_offset = checked_add(payload_start_, offset, "v3 object payload");
-        const auto end_offset = checked_add(begin_offset, size, "v3 object payload");
-        if (end_offset > file_.size()) { throw ArtifactError("v3 object extends beyond the file"); }
-        const std::span<const std::byte> bytes(file_.data() + begin_offset,
-                                                static_cast<std::size_t>(size));
-        Json config;
-        try {
-            const auto* begin = reinterpret_cast<const char*>(bytes.data());
-            config = Json::parse(begin, begin + bytes.size());
-        } catch (const Json::exception& error) {
-            throw ArtifactError(std::string("invalid tokenizer_config.json: ") + error.what());
-        }
-        const auto& value = require_string(config.at("chat_template"), "chat_template");
-        const auto raw = std::as_bytes(std::span(value.data(), value.size()));
-        return {raw.begin(), raw.end()};
+        const auto canonical = kQwen38CanonicalChatTemplate;
+        const auto* base = reinterpret_cast<const std::byte*>(canonical.data());
+        return {base, base + static_cast<std::ptrdiff_t>(canonical.size())};
     }
 
     const Json& directory_;
