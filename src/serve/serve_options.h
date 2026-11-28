@@ -37,18 +37,6 @@ struct ServeOptions {
     std::uint32_t max_pending_requests     = 16;
     std::uint32_t pending_timeout_ms       = 30000;
     std::uint32_t prefill_chunk            = 1024;
-    // Sub-step bounding one prefill execution unit (128-aligned, in [128, prefill_chunk]).
-    // Unset by default: the step equals the prefill chunk (no split).
-    std::optional<std::uint32_t> prefill_step_tokens;
-    // Fixed decode-round compensation between prefill steps. Set only when
-    // --prefill-decode-rounds is passed explicitly; unset selects proportional
-    // compensation driven by prefill_decode_target_ms.
-    std::optional<std::uint32_t> prefill_decode_rounds;
-    std::uint32_t prefill_decode_target_ms = 100;
-    // p12: max number of prefill lanes packed into one batched prefill execution unit
-    // (T = K*step tokens). Validated >= 2 at startup; the effective K is clamped to
-    // max_concurrency (a batch can never exceed the lane count).
-    std::uint32_t prefill_batch = 4;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;

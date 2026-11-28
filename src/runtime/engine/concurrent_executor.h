@@ -46,31 +46,11 @@ public:
         : instance_(instance), device_(device.device), max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
-          prefill_decode_rounds_(options.prefill_decode_rounds.value_or(0)),
-          prefill_decode_target_ms_(options.prefill_decode_target_ms),
-          prefill_batch_(std::min(options.prefill_batch, max_concurrency_)),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           admission_capacity_(instance.program->admission_capacity()) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("concurrent executor bounds are invalid");
-        }
-        if (prefill_decode_rounds_ != 0 && prefill_decode_rounds_ > 64) {
-            throw std::invalid_argument(
-                "concurrent executor prefill decode rounds must be in [1,64]");
-        }
-        if (prefill_decode_rounds_ == 0 && prefill_decode_target_ms_ < 10) {
-            throw std::invalid_argument(
-                "concurrent executor prefill decode target must be at least 10 ms");
-        }
-        if (options.prefill_step_tokens.has_value()) {
-            const std::uint32_t prefill_step = *options.prefill_step_tokens;
-            if (prefill_step == 0 || prefill_step % 128 != 0 || prefill_step < 128 ||
-                prefill_step > options.prefill_chunk) {
-                throw std::invalid_argument(
-                    "concurrent executor prefill step tokens must be 128-aligned and within "
-                    "[128, prefill_chunk]");
-            }
         }
         if (admission_capacity_.active_lanes != max_concurrency_ ||
             admission_capacity_.main_kv_pages == 0) {
@@ -291,7 +271,7 @@ private:
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
         }
-        snapshot.prefilling_requests = prefill_lane_count();
+        snapshot.prefilling_requests = prefill_lane_ ? 1 : 0;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] == nullptr) { continue; }
             ++snapshot.running_requests;
@@ -606,7 +586,7 @@ private:
     void fail_request_scope(const std::shared_ptr<Request>& request, std::uint32_t lane,
                             std::exception_ptr error) {
         instance_.program->abort_lane(lane);
-        release_prefill_lane(lane);
+        if (prefill_lane_ == lane) { release_active_prefill(); }
         complete_error(request, std::move(error));
     }
 
@@ -617,62 +597,13 @@ private:
         invalidate_lane_plans(lane);
     }
 
-    // A decode-ready MTP lane whose state is not MTP-aligned is a genuine engine-scope desync
-    // (the p12 multi-lane + MTP interaction). It is isolated to a contained per-request error --
-    // the lane is freed and the request completed as unavailable -- so the ready lanes, and the
-    // engine, keep serving, instead of one bad row aborting the batch and locking the whole
-    // executor (the regression that 503-stormed production). The lane's resources are released,
-    // not deferred, so a desynced lane cannot livelock.
-    void isolate_not_ready_decode_lane(std::uint32_t lane) {
-        const std::shared_ptr<Request> request = slots_[lane];
-        if (request == nullptr) { return; }
-        const std::exception_ptr error = std::make_exception_ptr(RequestError(
-            RequestErrorKind::Unavailable,
-            "MTP lane is not decode-ready; request isolated to preserve engine availability"));
-        fail_request_scope(request, lane, error);
-        if (slots_[lane] != nullptr) { remove_completed_slot(lane); }
-    }
-
-    // --- Multi-lane prefill set helpers (p12). All run on the worker thread only. ---
-    [[nodiscard]] std::uint32_t prefill_lane_count() const noexcept {
-        std::uint32_t count = 0;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (prefill_lanes_[lane]) { ++count; }
-        }
-        return count;
-    }
-
-    [[nodiscard]] bool prefill_transient_lane_in_use() const noexcept {
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (prefill_lanes_[lane] && prefill_lane_transient_[lane]) { return true; }
-        }
-        return false;
-    }
-
-    // Round-robin: resume after the last-advanced lane so concurrent prefill lanes advance in
-    // turn instead of one lane monopolizing the worker. The compensation is per prefill unit
-    // wall clock (p11), independent of how many lanes are in the set.
-    [[nodiscard]] std::uint32_t next_prefill_lane() {
-        for (std::uint32_t i = 1; i <= max_concurrency_; ++i) {
-            const std::uint32_t lane = (prefill_rotate_cursor_ + i) % max_concurrency_;
-            if (prefill_lanes_[lane]) {
-                prefill_rotate_cursor_ = lane;
-                return lane;
-            }
-        }
-        throw std::logic_error("prefill rotation found no active prefill lane");
-    }
-
-    void enter_prefill_lane(std::uint32_t lane, bool owns_transient) noexcept {
-        prefill_lanes_[lane]          = true;
-        prefill_lane_transient_[lane] = owns_transient;
-    }
-
-    void release_prefill_lane(std::uint32_t lane) noexcept {
-        if (!prefill_lanes_[lane]) { return; }
-        if (prefill_lane_transient_[lane]) { instance_.request_memory.deactivate(); }
-        prefill_lanes_[lane]          = false;
-        prefill_lane_transient_[lane] = false;
+    // Single-lane prefill (p16): at most one lane is in prefill state at a time.
+    // `prefill_transients_owned_` tracks whether that lane owns the shared RequestMemory region
+    // (vision); it is a single prefix, so it must be deactivated when the lane drains.
+    void release_active_prefill() noexcept {
+        if (prefill_transients_owned_) { instance_.request_memory.deactivate(); }
+        prefill_lane_.reset();
+        prefill_transients_owned_ = false;
     }
 
     void consume_service_work(const std::shared_ptr<Request>& request, std::uint64_t work) {
@@ -701,7 +632,7 @@ private:
             const auto& request = slots_[lane];
             if (request == nullptr || !cancelled_at_boundary[lane]) { continue; }
             instance_.program->abort_lane(lane);
-            release_prefill_lane(lane);
+            if (prefill_lane_ == lane) { release_active_prefill(); }
             complete_cancelled(request);
             remove_completed_slot(lane);
             changed = true;
@@ -790,7 +721,7 @@ private:
         if (cancel_at_boundary) {
             if (!request->lane) { throw std::logic_error("cancelled prefill has no request lane"); }
             const std::uint32_t lane = *request->lane;
-            release_prefill_lane(lane);
+            release_active_prefill();
             instance_.program->abort_lane(lane);
             complete_cancelled(request);
             remove_completed_slot(lane);
@@ -798,7 +729,7 @@ private:
         }
         if (!step.complete) { return; }
         if (!request->lane) { throw std::logic_error("completed prefill has no request lane"); }
-        release_prefill_lane(*request->lane);
+        release_active_prefill();
         request->begin = step.summary;
         if (step.round.tokens.size() != 1) {
             throw std::logic_error("prefill did not license exactly one token");
@@ -811,7 +742,7 @@ private:
     }
 
     void run_prefill_step(std::uint32_t lane) {
-        if (!prefill_lanes_[lane]) { throw std::logic_error("no request owns staged prefill"); }
+        if (prefill_lane_ != lane) { throw std::logic_error("no request owns staged prefill"); }
         const auto request = slots_[lane];
         if (request == nullptr || request->decode_ready) {
             throw std::logic_error("staged prefill lane has invalid request state");
@@ -820,68 +751,6 @@ private:
         const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
         resolve_prefill_step(request, step, cancel_at_boundary);
         publish_runtime_stats();
-    }
-
-    // p12b 2.3a (stage 1): a batched prefill unit -- up to `prefill_batch_` packable same-step
-    // prefill lanes, driven as one execution unit.
-    struct PrefillBatchUnit {
-        std::array<std::uint32_t, kMaximumConcurrency> lanes{};
-        std::size_t size = 0;
-        [[nodiscard]] std::span<const std::uint32_t> span() const noexcept {
-            return {lanes.data(), size};
-        }
-    };
-
-    // Collect up to `prefill_batch_` packable same-step prefill lanes into a batched unit, in
-    // ascending lane order. A lane is packable when it is a plain text lane with a full prefill
-    // step remaining (Program::prefill_lane_packable); tail/vision/checkpoint lanes are excluded
-    // and continue on the single-lane path (design D5).
-    [[nodiscard]] PrefillBatchUnit collect_prefill_batch() const {
-        PrefillBatchUnit unit;
-        for (std::uint32_t lane = 0; lane < max_concurrency_ && unit.size < prefill_batch_; ++lane) {
-            if (prefill_lanes_[lane] && instance_.program->prefill_lane_packable(lane)) {
-                unit.lanes[unit.size++] = lane;
-            }
-        }
-        return unit;
-    }
-
-    // Drive a batched prefill unit: one advance_prefill_batch for the whole unit (unit-scoped
-    // cross-lane require_pages + per-lane forward), then resolve each lane's step. Only called for
-    // a unit of size >= 2; a lone lane falls back to run_prefill_step.
-    void run_prefill_batch(const PrefillBatchUnit& unit) {
-        if (unit.size < 2) { throw std::logic_error("batched prefill unit has fewer than two lanes"); }
-        const std::vector<PrefillStepResult> results =
-            instance_.program->advance_prefill_batch(unit.span());
-        if (results.size() != unit.size) {
-            throw std::logic_error("batched prefill unit returned an inconsistent result count");
-        }
-        for (std::size_t row = 0; row < unit.size; ++row) {
-            const std::uint32_t lane = unit.lanes[row];
-            const auto request = slots_[lane];
-            if (request == nullptr) {
-                throw std::logic_error("batched prefill unit names a lane with no request");
-            }
-            const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
-            resolve_prefill_step(request, results[row], cancel_at_boundary);
-        }
-        publish_runtime_stats();
-    }
-
-    // Decode compensation owed after one prefill execution unit. Fixed mode pays the configured
-    // count; proportional mode pays one decode round per `prefill_decode_target_ms` of measured
-    // prefill wall clock (clamped to [1, 32]), so the compensation scales with the device speed
-    // instead of a hardware-specific constant.
-    void set_decode_compensation(Clock::duration prefill_wall) {
-        if (prefill_decode_rounds_ != 0) {
-            decode_compensation_target_ = prefill_decode_rounds_;
-            return;
-        }
-        const auto target = std::chrono::milliseconds(prefill_decode_target_ms_);
-        const auto ceil_units =
-            (prefill_wall.count() + target.count() - 1) / target.count();
-        decode_compensation_target_ =
-            static_cast<std::uint32_t>(std::clamp<std::int64_t>(ceil_units, 1, 32));
     }
 
     [[nodiscard]] std::vector<std::shared_ptr<Request>> pending_snapshot() const {
@@ -1047,27 +916,26 @@ private:
                     instance_.request_memory.activate(summary.transient_bytes,
                                                       summary.transient_alignment);
                 }
-                enter_prefill_lane(lane, owns_transient);
+                prefill_lane_             = lane;
+                prefill_transients_owned_ = owns_transient;
                 transient = owns_transient ? instance_.request_memory.region()
                                            : TransientRegion{};
             }
             publish_runtime_stats();
-            target_started                = true;
-            const auto step_started        = Clock::now();
+            target_started = true;
             const PrefillStepResult first = instance_.program->start_prefill_lane(
                 lane, std::move(request->prompt), std::move(selected_plan), transient,
                 &request->output, request->cancelled);
-            if (!first.complete && !prefill_lanes_[lane]) {
+            if (!first.complete && prefill_lane_ != lane) {
                 throw std::logic_error("partial prefill did not retain its execution owner");
             }
             const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
             resolve_prefill_step(request, first, cancel_at_boundary);
-            set_decode_compensation(Clock::now() - step_started);
             publish_runtime_stats();
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             if (target_started) { instance_.program->abort_lane(lane); }
-            release_prefill_lane(lane);
+            if (prefill_lane_ == lane) { release_active_prefill(); }
             slots_[lane].reset();
             invalidate_lane_plans(lane);
             complete_error(request, error);
@@ -1134,10 +1002,10 @@ private:
                 // Transient-region gate: a lane that stages prefill activations in the shared
                 // RequestMemory region (vision) may not run concurrently with another such lane,
                 // because that region is a single prefix. Text lanes stage no transient region
-                // (transient_bytes == 0) and freely join the multi-lane prefill set, so this gate
+                // (transient_bytes == 0) and freely share the single prefill lane, so this gate
                 // only defers a second transient-owning lane until the first drains.
                 if (head->lane_plans[head_lane->lane]->summary().transient_bytes != 0 &&
-                    prefill_transient_lane_in_use()) {
+                    prefill_transients_owned_) {
                     return control_progress ? AdmissionProgress::ControlProgress
                                             : AdmissionProgress::None;
                 }
@@ -1231,30 +1099,12 @@ private:
 
     void run_decode_round(const RoundMembership& membership) {
         const auto round_started = Clock::now();
-        // Admit only genuinely ready lanes to the batch. Non-MTP backends admit every
-        // decode-ready lane unchanged; MTP backends isolate a desynced lane (contained error)
-        // so it cannot abort the round and lock the engine.
-        const bool isolate_not_ready =
-            instance_.program->speculative_backend() == SpeculativeBackend::Mtp;
-        std::array<std::uint32_t, kMaximumConcurrency> ready_lanes{};
-        std::array<RoundBudget, kMaximumConcurrency> ready_budgets{};
-        std::size_t ready = 0;
-        for (std::size_t row = 0; row < membership.size; ++row) {
-            const std::uint32_t lane = membership.lanes[row];
-            if (isolate_not_ready && !instance_.program->mtp_lane_decode_ready(lane)) {
-                isolate_not_ready_decode_lane(lane);
-                continue;
-            }
-            ready_lanes[ready]   = lane;
-            ready_budgets[ready] = membership.budgets[row];
-            ++ready;
-        }
-        if (ready == 0) {
+        if (membership.empty()) {
             publish_runtime_stats();
             return;
         }
-        const std::span<const std::uint32_t> lanes(ready_lanes.data(), ready);
-        const std::span<const RoundBudget> budgets(ready_budgets.data(), ready);
+        const std::span<const std::uint32_t> lanes = membership.lane_span();
+        const std::span<const RoundBudget> budgets = membership.budget_span();
         std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> previous_speculative{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const auto& stats = instance_.program->speculative_stats_lane(lanes[row]);
@@ -1398,12 +1248,8 @@ private:
             pending.assign(pending_.begin(), pending_.end());
             pending_.clear();
         }
-        if (prefill_lane_count() > 0) {
-            if (prefill_transient_lane_in_use()) { instance_.request_memory.deactivate(); }
-            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                prefill_lanes_[lane]          = false;
-                prefill_lane_transient_[lane] = false;
-            }
+        if (prefill_lane_) {
+            release_active_prefill();
         }
         protection_.reset();
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -1419,7 +1265,6 @@ private:
 
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
-        std::uint32_t decode_rounds_since_prefill = 0;
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex_);
@@ -1445,53 +1290,24 @@ private:
                 const bool have_pending          = expire_pending_requests();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
-                RoundMembership membership = build_round_membership();
 
-                if (prefill_lane_count() > 0) {
-                    if (!membership.empty() &&
-                        decode_rounds_since_prefill < decode_compensation_target_) {
-                        run_decode_round(membership);
-                        ++decode_rounds_since_prefill;
-                        previous_unit_was_decode = true;
-                        // The membership is now stale: the round may have completed and cleared
-                        // lanes, so it must not be re-decoded below. Invalidate it; a fresh
-                        // membership is built next iteration.
-                        membership = RoundMembership{};
-                    } else {
-                        const PrefillBatchUnit unit = collect_prefill_batch();
-                        const auto step_started     = Clock::now();
-                        if (unit.size >= 2) {
-                            // p12b 2.3a (stage 1): drive the packable same-step lanes as one batched
-                            // prefill unit (unit-scoped cross-lane require_pages + per-lane forward).
-                            run_prefill_batch(unit);
-                        } else {
-                            // Single-lane fallback (design D5): a lone prefill lane, or a set whose
-                            // active lanes are all non-packable (tail/vision/checkpoint), advances on
-                            // the existing single-lane path, untouched.
-                            const std::uint32_t lane = next_prefill_lane();
-                            run_prefill_step(lane);
-                        }
-                        set_decode_compensation(Clock::now() - step_started);
-                        decode_rounds_since_prefill = 0;
-                        previous_unit_was_decode    = false;
-                        // A prefill unit just ran: the top-of-iteration membership no longer
-                        // reflects the lane set (a lane may have entered or left decode-ready), so
-                        // the fall-through below must not decode it. Invalidate it; a fresh
-                        // membership is built next iteration.
-                        membership = RoundMembership{};
-                    }
-                    // Multi-lane (p12): only block admission while the prefill set is full. With a
-                    // free lane, fall through so the next pending request can enter prefill
-                    // concurrently instead of waiting for the current lanes to drain.
-                    if (prefill_lane_count() >= max_concurrency_) {
-                        continue;
-                    }
+                // Single-lane prefill has priority (p16): advance the in-prefill lane's full-chunk
+                // step. The other decode-ready requests wait this round (no decode compensation
+                // interleave); they join the decode pool once this lane drains.
+                if (prefill_lane_) {
+                    run_prefill_step(*prefill_lane_);
+                    previous_unit_was_decode = false;
+                    continue;
                 }
 
+                RoundMembership membership = build_round_membership();
+                // Admit a pending request when the decode pool is empty (the first request, or after
+                // every lane has drained) or right after a decode round (to fill a free lane so
+                // concurrent requests progress). A request in prefill occupies its lane but is not
+                // decode-ready, so this never admits a second concurrent prefill.
                 if (have_pending && (membership.empty() || previous_unit_was_decode)) {
                     const AdmissionProgress progress = try_admit_one();
                     if (progress == AdmissionProgress::RanGpuUnit) {
-                        decode_rounds_since_prefill = 0;
                         previous_unit_was_decode = false;
                         continue;
                     }
@@ -1505,6 +1321,8 @@ private:
                     previous_unit_was_decode = true;
                     continue;
                 }
+                // Nothing to do: the cv wait at the top of the loop handles idling.
+                previous_unit_was_decode = false;
             } catch (...) {
                 // Engine scope only. Everything whose blast radius is a single request is caught
                 // and completed at its own site (fail_request_scope for output/publication,
@@ -1525,13 +1343,6 @@ private:
     const int device_;
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
-    const std::uint32_t prefill_decode_rounds_;
-    const std::uint32_t prefill_decode_target_ms_;
-    // p12b 2.3a (stage 1): max packable prefill lanes in one batched unit; the configured
-    // `--prefill-batch` clamped to max_concurrency. 1 (or <2 active packable lanes) leaves all
-    // prefill on the existing single-lane path.
-    const std::uint32_t prefill_batch_;
-    std::uint32_t decode_compensation_target_ = 0;
     const std::chrono::milliseconds pending_timeout_;
     const AdmissionResources admission_capacity_;
 
@@ -1543,14 +1354,13 @@ private:
     std::size_t outstanding_       = 0;
     std::uint64_t next_request_id_ = 1;
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};
-    // Multi-lane prefill set (p12): the engine is single-worker, so at most one prefill unit
-    // executes at a time; the set tracks which lanes are *in prefill state* (partial KV written,
-    // awaiting more steps) rather than which is running. `prefill_lane_transient_` marks the lanes
-    // that own the shared RequestMemory region (vision); it is a single prefix, so at most one such
-    // lane may be active. Text lanes stage no transient region and freely share the set.
-    std::array<bool, kMaximumConcurrency> prefill_lanes_{};
-    std::array<bool, kMaximumConcurrency> prefill_lane_transient_{};
-    std::uint32_t prefill_rotate_cursor_ = 0;
+    // Single-lane prefill (p16): at most one lane is in prefill state at a time. The lane is in
+    // prefill state (partial KV written, awaiting more steps) until its chunk completes, after
+    // which it joins the decode pool. `prefill_transients_owned_` marks whether that lane owns the
+    // shared RequestMemory region (vision); it is a single prefix, so it is deactivated when the
+    // lane drains.
+    std::optional<std::uint32_t> prefill_lane_;
+    bool prefill_transients_owned_ = false;
     std::array<std::uint64_t, kMaximumConcurrency> lane_plan_versions_{};
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;

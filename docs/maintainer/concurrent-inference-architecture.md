@@ -840,42 +840,39 @@ boundary 最多发布一个新 admitted request。
 
 ### 7.3 Decode/prefill policy
 
-当有 prefill owner 时，调度策略为：
+当有 prefill owner 时，调度策略为（p16 起：单 lane、prefill 优先、prefill 期间不插 decode）：
 
 ```text
-if DECODE_READY is nonempty and rounds_since_prefill < prefill_decode_rounds:
-    run one DecodeRound containing all of them
-    increment rounds_since_prefill
+if 有 prefill owner:
+    推进该 owner 的整 chunk prefill step（其余 decode-ready 请求本轮等待）
+    完成则退出 prefill 态
+else if pending 非空且 decode 池为空:
+    准入一条
+else if DECODE_READY 非空:
+    对全部 decode-ready lane 跑一轮 DecodeRound
 else:
-    run one latency-bounded PrefillChunk
-    reset rounds_since_prefill
+    在 cv 上等待
 ```
 
-`EngineOptions::prefill_decode_rounds` / `--prefill-decode-rounds` 启动时固定为 `1..64`，
-默认 `1` 保持原交替顺序。实验性增大该值会给已有输出流更多 decode 服务，代价是新请求的
-prefill 墙钟时间和 TTFT 增加。它不缩小 prefill step，也不改变 admission 的 service-work 计费。
-每轮仍重新处理 cancellation、构建包含全部 ready lanes 的 compact batch 并完成 publication；
-burst 不持有跨轮 membership，也不延迟这些 boundary 操作。
+p11 的 prefill sub-step 墙钟封顶与 `--prefill-decode-rounds` / `--prefill-decode-target-ms`
+比例式/固定 decode 补偿，以及 p12 的多 lane prefill 集合与 `--prefill-batch` 批量单元，均随
+p16 移除。因此不再有"prefill 期间插 N 个 decode round"的交错：prefill 独占单 lane 直至完成，
+decode 在该请求加入 decode 池后正常并发推进。C=1 单请求下多 lane 结构性不可达，输出逐
+token 不变。
 
-因此 decode 和 prefill 同时持续 runnable 时（`N=prefill_decode_rounds`）：
-
-```text
-PrefillChunk -> N DecodeRounds -> PrefillChunk -> N DecodeRounds -> ...
-```
-
-没有 decode-ready request 时，prefill chunks 连续执行；没有 prefill owner 时，decode rounds 连续执行。
+没有 decode-ready request 时，prefill 连续执行；没有 prefill owner 时，decode rounds 连续执行。
 
 当没有 prefill owner 而 ordered pending queue 非空时，§5 选中的 head 或 backfill request 占用下一次
 prefill/finalization opportunity：GPU idle 时可以立即 admission；已有 decode-ready rows 时，先完成一个
 DecodeRound，再 admission selected request 并执行它的 first prefill/finalization unit。若该 unit 未完成，
-它成为唯一 prefill owner，计数归零并进入上述顺序；若它完成，request 在下一 boundary 加入 decode batch。持续
-ingress 因此不能在两个 donor progress rounds 之间连续 admission 多个 requests，也不能无限延迟 frozen
-frontier 的 decode progress。
+它成为唯一 prefill owner 并推进到完成（prefill 期间其余 decode-ready 请求等待）；若它完成，request 在下一
+boundary 加入 decode batch。持续 ingress 因此不能在一个 prefill owner 完成前连续 admission 多个
+requests，也不能无限延迟 frozen frontier 的 decode progress。
 
-Prefill chunk profile 限制插入两个 decode rounds 之间的 GPU 时间。其具体 token/media extent 是经过
-target 和 hardware qualification 的配置，不属于 scheduler semantic。Vision 和其他 prefill GPU phases
-必须本身构成 bounded unit，或已被计入该 chunk 的 latency bound；不存在 scheduler 之外的
-unbounded prefill work。
+Prefill chunk profile 限定单个 prefill 执行单元的 GPU 时间（p16 起该单元独占单 lane 推进，
+不再与 decode rounds 交错）。其具体 token/media extent 是经过 target 和 hardware qualification
+的配置，不属于 scheduler semantic。Vision 和其他 prefill GPU phases 必须本身构成 bounded unit，
+或已被计入该 chunk 的 latency bound；不存在 scheduler 之外的 unbounded prefill work。
 
 ### 7.4 Joining and leaving decode
 

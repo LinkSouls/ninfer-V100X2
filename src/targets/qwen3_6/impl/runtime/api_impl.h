@@ -179,19 +179,6 @@ runtime::PrefillStepResult Program<Variant>::advance_prefill_lane(std::uint32_t 
 }
 
 template <>
-std::vector<runtime::PrefillStepResult>
-Program<Variant>::advance_prefill_batch(std::span<const std::uint32_t> lanes) {
-    if (impl_ == nullptr) { throw std::logic_error("Program has no impl to advance a prefill batch"); }
-    return impl_->advance_prefill_batch(lanes);
-}
-
-template <>
-bool Program<Variant>::prefill_lane_packable(std::uint32_t lane) const noexcept {
-    // Fail-safe: an absent impl means no lane can be verified packable, so it stays single-lane.
-    return impl_ != nullptr && impl_->prefill_lane_packable(lane);
-}
-
-template <>
 runtime::BatchedGeneratedRound
 Program<Variant>::decode_batch(std::span<const std::uint32_t> lanes,
                                std::span<const runtime::RoundBudget> budgets) {

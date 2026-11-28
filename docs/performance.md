@@ -648,10 +648,15 @@ accompany the chart; full local reports retain request-level counts and schedule
 
 ### Decode service during another request's prefill (2026-10-22)
 
-The experimental `--prefill-decode-rounds N` policy gives existing streams up to `N`
-decode rounds between prefill steps. Default `1` retains alternation; `4` favors streams
-already producing output. This changes scheduling, with the same decode operators and
-1024-token prefill chunk. It has no effect on a single active request.
+> **Superseded by p16.** The `--prefill-decode-rounds` knob and the p11 sub-step /
+> decode-compensation mechanism it controlled were removed by p16; the concurrent executor is
+> now single-lane, prefill-priority, with no decode interleave during prefill. The numbers below
+> are a historical record of the p11 policy and no longer correspond to a runnable option.
+
+The (removed) `--prefill-decode-rounds N` policy gave existing streams up to `N`
+decode rounds between prefill steps. Default `1` retained alternation; `4` favored streams
+already producing output. This changed scheduling, with the same decode operators and
+1024-token prefill chunk. It had no effect on a single active request.
 
 This comparison uses the same QUASAR/TP2/MTP4, INT8 group-64 KV, Graph, greedy,
 long-attention and fast-decode settings as the matrix above, with **two cold 85000-token

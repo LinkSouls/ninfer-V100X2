@@ -782,7 +782,6 @@ curl http://127.0.0.1:8080/v1/models \
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
 | `--prefill-chunk N` | text-prefill chunk | `1024` |
-| `--prefill-decode-rounds N` | experimental decode rounds between prefill steps while both phases are runnable; `1..64`; larger values favor existing streams and delay the prefilling request's first token | `1` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | CUDA device index | `0` |
 | `--tp 1\|2` | tensor-parallel width; `2` splits the model across two GPUs | `1` |
@@ -958,11 +957,11 @@ it does not wait for a degenerate BPE word to finish. This is cooperative cancel
 hard real-time bound on allocations or individual Unicode-library calls.
 There is no admission ETA or unbounded overflow queue.
 
-When prefill and decode are both runnable, `--prefill-decode-rounds N` runs up to `N`
-compact decode rounds between bounded prefill steps. The default `1` retains alternation;
-larger values favor existing streams and increase the prefilling request's TTFT. Each round
-still includes every decode-ready lane and processes completion/cancellation at its boundary.
-With one active request, or when only one phase is runnable, this option has no effect.
+When prefill and decode are both runnable, the concurrent executor gives the prefilling lane
+priority: it advances the whole prefill to completion before the next compact decode round. A
+single prefill lane runs at a time (the p11 sub-step / decode-compensation and p12 multi-lane /
+batched-prefill mechanisms were removed by p16), so a queued request's TTFT is dominated by the
+remaining prefill time of the request ahead of it. With one active request this is unchanged.
 
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting

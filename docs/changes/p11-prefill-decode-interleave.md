@@ -1,5 +1,12 @@
 # p11 — prefill/decode interleave
 
+> **已被 p16 移除/取代。** The p11 prefill sub-step and decode-compensation mechanisms (and the
+> p12 multi-lane / batched-prefill extensions built on them) were removed by
+> `p16-remove-p11-p12-mechanisms`. The concurrent executor is now single-lane, prefill-priority,
+> with no decode interleave during prefill. The `--prefill-step-tokens`,
+> `--prefill-decode-target-ms`, `--prefill-decode-rounds`, and `--prefill-batch` options no longer
+> exist. This document is retained as a historical record of the p11 design and its measurements.
+
 Local scheduling-layer change to the concurrent executor: it caps the wall clock of a
 prefill execution unit and stops starving an active decode while a prefill is in flight.
 

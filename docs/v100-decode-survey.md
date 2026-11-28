@@ -326,7 +326,7 @@ TP4 residual/collective/RMSNorm 融合继续列为低优先级待优化：必须
 
 | 具体机制 | 对当前目标的作用 | 接入或研究状态 |
 |---|---|---|
-| prefill 步间执行多轮 decode | 已有流在其他请求 prefill 时得到更多输出机会 | 已接入 `--prefill-decode-rounds`，默认 1；本地 85K × 2 / MTP4 对照见下文 |
+| prefill 步间执行多轮 decode | 已有流在其他请求 prefill 时得到更多输出机会 | **已被 p16 移除**：原 `--prefill-decode-rounds` 及 p11 sub-step/decode 补偿机制随 p16 删除；执行器回退为单 lane、prefill 优先、prefill 期间不插 decode。本地 85K × 2 / MTP4 对照见下文（历史记录） |
 | 有 decoder 时缩小 prefill slice，无 decoder 时恢复完整 chunk | 缩短一次 prefill 对已有流的连续阻塞；可能牺牲 prefill 和整组吞吐 | **P1 待验证**。PR 同时增加 `PrefillStepResult::service_units`，使小片段不逐次扣完整服务配额；本地接入必须与现有树检查点切分、slice/完整 chunk 切换的 admission 计费一起验证，不能只复制 `min(chunk, slice)` |
 | 合并连续物理页传输、固定页内存中转、避免恢复后立即被覆盖的 GDN 导入 | 降低归档/恢复成本，可能减少会话切换停顿 | **P2 保留参考**。本地 `transfer_kv_pages` 已合并连续页；pinned staging 尚未作本地 A/B。属于缓存路径，按用户本轮范围暂不接入 |
 | GPU 前缀页引用计数、跨 lane 共享和写时复制 | 共同前缀请求可减少重复 GPU KV 占用 | **P2 保留参考**。与本地不可变 host chunk 共享不同，不应视作树缓存已经覆盖；尚无本地单请求或总吞吐收益证据，本轮不改缓存 |
@@ -335,7 +335,9 @@ TP4 residual/collective/RMSNorm 融合继续列为低优先级待优化：必须
 | CPU Vision、GPU Vision 临时空间按需分配、VMM 换出并恢复 KV/state | 以 CPU 工作或搬运时间换取视觉显存空间 | **低优先级保留参考**，服务于视觉/容量目标；没有证据支持纯文本稳态 decode 提速 |
 | 队列超时可禁用、prefill 进度、SSE keepalive、模型上下文公告 | 改善长请求服务体验与客户端集成 | **低优先级保留参考**，不作为 decode 算力收益 |
 
-已接入的多轮 decode 在 QUASAR TP2、MTP4、两个同时提交的冷请求（每条 85000 输入、
+**p16 已移除该多轮 decode 机制**（`--prefill-decode-rounds` 与 p11 sub-step/decode 补偿），
+执行器回退为单 lane、prefill 优先。以下为该机制存在时的历史测量，供对照，不再是可运行选项。
+原测量：在 QUASAR TP2、MTP4、两个同时提交的冷请求（每条 85000 输入、
 2048 输出）、chunk 1024 下，把已有流在混合期间的 committed wall 输出速度从
 5.026 提高到 17.689 tok/s；该流整个 decode 区间从 22.894 提高到 24.044 tok/s。
 代价是后一个请求的 TTFT 增加 5.75 秒，整组吞吐下降约 0.5%。这不是单请求稳态

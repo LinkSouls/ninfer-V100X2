@@ -153,23 +153,6 @@ struct EngineOptions {
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 1024;
-    // Sub-step (tokens) bounding one prefill execution unit: 128-aligned and in
-    // [128, prefill_chunk]. A full chunk completes in successive sub-steps, which caps the
-    // per-unit wall clock so concurrent decode is not starved on slow devices. Unset by
-    // default: the step equals the prefill chunk (no split, the whole-chunk path).
-    std::optional<std::uint32_t> prefill_step_tokens;
-    // Fixed decode rounds between bounded prefill steps when both phases are runnable (1..64).
-    // Set to select fixed-count compensation; left unset to select proportional compensation,
-    // which runs one decode round per `prefill_decode_target_ms` of measured prefill wall clock.
-    std::optional<std::uint32_t> prefill_decode_rounds;
-    // Target interval in milliseconds (>= 10) between decode rounds while a request is
-    // prefilling, used when `prefill_decode_rounds` is unset.
-    std::uint32_t prefill_decode_target_ms = 100;
-    // p12: max prefill lanes packed into one batched prefill execution unit (T = K*step tokens).
-    // Validated >= 2 by the serve layer; the effective K is clamped to max_concurrency. Consumed
-    // by the multi-lane executor's batch packing (sub-change 3); until that lands the knob is an
-    // inert config contract (validated + bannered) and single-lane prefill is unchanged.
-    std::uint32_t prefill_batch = 4;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // Optional disk third tier for host historical KV. When `disk_kv_dir` is non-empty AND
     // `disk_kv_capacity_gib` is > 0, branches demoted from the host prefix budget are persisted

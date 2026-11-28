@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
         options.max_context = (length + output + 4095) / 4096 * 4096;
         options.kv_capacity = capacity ? ninfer::KvCapacityPolicy::explicit_capacity(capacity)
                                        : ninfer::KvCapacityPolicy::automatic();
-        options.prefill_chunk = chunk; options.prefill_decode_rounds = 1;
+        options.prefill_chunk = chunk;
         options.kv_cache = ninfer::KvCacheStorage::Int8Group64;
         options.max_concurrency = width; options.pending_timeout_ms = 1800000;
         options.use_cuda_graph = true; options.prefix_cache_tokens = 0;

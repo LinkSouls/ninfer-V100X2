@@ -16,22 +16,20 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 int main(int argc, char** argv) {
     try {
-        if (argc < 7) { throw std::invalid_argument("usage: bench ARTIFACT CORPUS INPUT_TOKENS CONCURRENCY OUTPUT_TOKENS REPORT.json [--tp 2|4] [--kv-capacity TOKENS] [--prefill-decode-rounds N]"); }
+        if (argc < 7) { throw std::invalid_argument("usage: bench ARTIFACT CORPUS INPUT_TOKENS CONCURRENCY OUTPUT_TOKENS REPORT.json [--tp 2|4] [--kv-capacity TOKENS]"); }
         const unsigned length = std::stoul(argv[3]), concurrency = std::stoul(argv[4]), output = std::stoul(argv[5]);
-        unsigned tp = 2, kv_capacity = 180000, decode_rounds = 1;
+        unsigned tp = 2, kv_capacity = 180000;
         for (int i = 7; i < argc; i += 2) {
             if (i + 1 >= argc) { throw std::invalid_argument("benchmark option requires a value"); }
             const std::string option = argv[i];
             const unsigned value = std::stoul(argv[i + 1]);
             if (option == "--tp") { tp = value; }
             else if (option == "--kv-capacity") { kv_capacity = value; }
-            else if (option == "--prefill-decode-rounds") { decode_rounds = value; }
             else { throw std::invalid_argument("unknown benchmark option: " + option); }
         }
         if (length < 1 || length > 85000 || concurrency < 1 || concurrency > 8 || output < 2) {
             throw std::invalid_argument("invalid workload");
         }
-        if (decode_rounds < 1 || decode_rounds > 64) { throw std::invalid_argument("invalid decode burst"); }
         if ((tp != 2 && tp != 4) || kv_capacity < 180000 || length + output + 7 > 180000) {
             throw std::invalid_argument("invalid tensor-parallel width or KV capacity");
         }
@@ -46,7 +44,6 @@ int main(int argc, char** argv) {
         options.max_context = 180000;
         options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(kv_capacity);
         options.prefill_chunk = 1024;
-        options.prefill_decode_rounds = decode_rounds;
         options.kv_cache = ninfer::KvCacheStorage::Int8Group64;
         options.max_concurrency = concurrency;
         options.use_cuda_graph = std::getenv("NINFER_BENCH_EAGER") == nullptr;
@@ -179,7 +176,7 @@ int main(int argc, char** argv) {
             {"concurrency", concurrency}, {"output_tokens_per_request", output},
             {"tp", tp}, {"mtp_drafts", 4}, {"graphs", options.use_cuda_graph},
             {"max_context", options.max_context}, {"kv_capacity", kv_capacity},
-            {"prefill_chunk", 1024}, {"prefill_decode_rounds", decode_rounds},
+            {"prefill_chunk", 1024},
             {"long_attention", true}, {"fast_decode", true},
             {"prefix_reuse", false}, {"committed_decode_tokens", committed},
             {"decode_wall_seconds", decode_wall}, {"total_decode_tok_s", committed / decode_wall},

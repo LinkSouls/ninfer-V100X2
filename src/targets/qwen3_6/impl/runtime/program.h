@@ -375,18 +375,8 @@ public:
     [[nodiscard]] SpeculativeBackend speculative_backend() const noexcept;
     // Per-lane MTP decode-ready predicate (mirrors the invariant decode_mtp_batch enforces).
     [[nodiscard]] bool mtp_lane_decode_ready(std::uint32_t lane) const noexcept;
-    // p12b 2.3a (stage 1): K-lane batched prefill unit. Reserves the unit's cross-lane RAM-KV
-    // pages up front, then advances each lane on the existing single-lane prefill body (the
-    // per-lane forward is not yet concatenated to a T=K*step wide GEMM). Returns one result per
-    // lane, in input order.
-    [[nodiscard]] std::vector<runtime::PrefillStepResult>
-    advance_prefill_batch(std::span<const std::uint32_t> lanes);
-    // p12b 2.3a (stage 1): true when this lane is a text lane with a full prefill step remaining,
-    // i.e. packable into a K-lane same-step unit (a tail/vision/checkpoint lane is not).
-    [[nodiscard]] bool prefill_lane_packable(std::uint32_t lane) const noexcept;
-    // The unit-scoped cross-lane RAM-KV page reservation (p12b 2.3a): reserve `sequence`'s
-    // current-step pages. Idempotent, so a batched unit reserves the whole unit up front and the
-    // per-lane path re-reserves the same range as a no-op.
+    // Per-lane RAM-KV page reservation: reserve `sequence`'s current-step pages before the
+    // prefill body runs.
     void reserve_prefill_ram_kv_pages(SequenceState& sequence,
                                       const RequestControl::Prefill& staged);
 
@@ -408,8 +398,6 @@ public:
     const std::uint32_t max_concurrency;
     const std::uint32_t prefix_cache_tokens;
     const std::uint32_t prefill_chunk;
-    // Effective prefill sub-step bounding one prefill execution unit (<= prefill_chunk).
-    const std::uint32_t prefill_step;
     const std::uint32_t draft_window;
     const RamKvOptions ram_kv;
     const bool volta_long_attention;

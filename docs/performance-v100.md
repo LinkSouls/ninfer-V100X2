@@ -1088,32 +1088,16 @@ The HTTP smoke uses a temporary local server with a 1,024-token capacity and 128
 The cache remains process-local and can resume only the current frontier or its saved complete
 turn/response checkpoint; see [serving cache behavior](serving.md#execution-behavior).
 
-## Multi-lane prefill orchestration and `--prefill-batch` (p12b)
+## Multi-lane prefill orchestration and `--prefill-batch` (p12b) — removed by p16
 
-The concurrent executor now treats `--prefill-batch` as a live control rather than an inert
-validated-only flag. When two or more prefill lanes sit at the same step size, the executor groups
-up to `K` of them (where `K` is `--prefill-batch`, clamped to the concurrency limit) into a single
-prefill execution unit: it reserves KV pages for every lane in the unit up front (so a mid-unit
-out-of-memory is detected before any forward runs), then advances each lane through the existing
-single-lane forward. Lanes that cannot be grouped (a lone lane, a ragged tail, a vision lane, or a
-lane below one quantum) fall back to the pre-existing single-lane path unchanged.
+The multi-lane prefill set and the `--prefill-batch` batched-prefill unit (p12/p12b), together
+with the p11 prefill sub-step and decode-compensation knobs, were removed by p16. The concurrent
+executor is now **single-lane, prefill-priority**: at most one lane is in prefill state at a time,
+it advances its whole chunk to completion, and no decode round is interleaved during prefill. The
+`--prefill-batch`, `--prefill-step-tokens`, `--prefill-decode-rounds`, and
+`--prefill-decode-target-ms` CLI options and their `EngineOptions` fields no longer exist.
 
-This is an **orchestration** change, not a throughput change. The lanes in a unit are advanced one
-at a time through the existing single-sequence forward; there is no batched GEMM and no batched
-attention kernel. Operator-level timing of the 27B hybrid stack (48 Gated-DeltaNet linear-attention
-layers + 16 full-attention layers) shows that in long-context prefill the full-attention layers
-dominate wall-clock — their KV read bandwidth is a floor that grouping lanes does not lower — while
-the GEMM term is a small fraction. Grouping therefore does not move end-to-end prefill throughput;
-it makes the multi-lane admission path concrete, gives the operator a real `--prefill-batch` knob,
-and lays the groundwork for a future batched-kernel change.
-
-Two related correctness points:
-
-- **C=1 is token-for-token unchanged.** With a single prefill lane the batched path is structurally
-  unreachable, so single-sequence output is bit-identical to before.
-- **Worker-loop liveness fix.** The multi-lane "fall through when a lane is free" admission change
-  left the worker loop's tail decode reusing a stale `RoundMembership` after a prefill unit had run,
-  which could re-decode an already-cleared lane, trip the decode-batch membership invariant, and lock
-  the whole engine. The loop now invalidates the iteration's membership after any prefill unit
-  (compensation decode, batched, or single-lane step), restoring the pre-existing decode
-  interleaving while keeping the concurrent-admission fall-through.
+This was an orchestration change, not a throughput gain, so its removal does not regress a
+measured end-to-end number. **C=1 is token-for-token unchanged** — the multi-lane path was
+structurally unreachable with a single request, so single-sequence output is bit-identical before
+and after p16.
