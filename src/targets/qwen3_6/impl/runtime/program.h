@@ -24,10 +24,12 @@
 #include <array>
 #include <atomic>
 #include <future>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -546,6 +548,35 @@ public:
     std::unordered_set<const PrefixKVChunk*> disk_restore_inflight;
     std::vector<std::future<void>> pending_disk_demotions;
     std::unique_ptr<HostWorkerPool> disk_demotion_pool;
+    // Bounded FIFO of asynchronous restore-read prefetches. Declared after the demotion pool so it
+    // is destroyed before it (and before disk_kv_store), draining in-flight prefetch reads while
+    // the store is still alive. Null when the disk tier is off.
+    std::unique_ptr<HostWorkerPool> disk_restore_prefetch_pool;
+    // Bounded LRU cache of prefetched demoted-chunk images, keyed by disk content identity. A
+    // restore read (load_disk_restore_images) consumes a cached image instead of issuing a disk
+    // read when a prefetch has already read it; a miss falls back to a disk read. The byte cap
+    // bounds host RAM; zero disables prefetching.
+    struct DiskRestorePrefetchCache {
+        std::mutex mutex;
+        // front = most recently used; the identity is the map key (copied into the node).
+        std::list<std::pair<DiskKVIdentity, DiskChunkImage>> lru;
+        std::unordered_map<DiskKVIdentity,
+                           std::list<std::pair<DiskKVIdentity, DiskChunkImage>>::iterator,
+                           DiskKVIdentityHash>
+            index;
+        std::uint64_t bytes = 0;
+    } disk_restore_prefetch;
+    std::uint64_t disk_restore_prefetch_byte_cap = 0; // 0 = prefetch disabled
+    // Observable count of restore reads served from the prefetch cache (a disk read avoided).
+    std::uint64_t disk_restore_prefetch_hits = 0;
+    // Submits a prefetch of the demoted chunks of `archive` covered by `base` pages into the
+    // prefetch cache. Non-blocking (the plan thread is the only submitter); a full queue, a
+    // disabled cache, or a host-resident (non-demoted) chunk set is a no-op, in which case the
+    // restore reads from disk on demand.
+    void submit_disk_restore_prefetch(const ArchivedPrefix& archive, std::uint32_t base);
+    // Consumes a prefetched image for `identity` (evicting it from the cache). Returns false on a
+    // miss, in which case the caller reads the chunk from the disk store.
+    bool take_disk_restore_prefetch(const DiskKVIdentity& identity, DiskChunkImage& out);
     // Observable count of restore attempts that fell back to full recompute because a demoted
     // chunk was unavailable (missing, torn, CRC/identity mismatch, or write not yet complete).
     std::uint64_t disk_kv_restore_failures = 0;

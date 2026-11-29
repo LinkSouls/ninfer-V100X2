@@ -1695,6 +1695,19 @@ chunk 页尾位置。同一身份携带同一 payload 字节，因此槽位仅�
 `restore_archived_prefix` 复用既有的页前缀导入路径把这些 chunk 导入请求的独占 GPU page——host 常驻
 chunk 与磁盘 chunk 走同一导入路径，磁盘 chunk 仅替换数据来源。恢复后的 KV 与降级前一致。
 
+**恢复读的预取（p16）**：`load_disk_restore_images` 读回某已降级 chunk 时，**先**查一个有界 LRU
+image 缓存（`disk_restore_prefetch`，按 chunk 的 `DiskKVIdentity` 键控）；命中则直接消费该 image、
+不再发起磁盘读，未命中才落回原有的同步磁盘读路径（§21.4 的回退语义不变，命中/未命中产出的
+`DiskChunkImage` 逐字节一致，仅时延不同）。该缓存由后台读线程预填充：plan 在最终化一个计划到
+含已降级 chunk 的归档前缀时（`request_plan` 尾部，`disk_restore_planned` 置位处）调用
+`submit_disk_restore_prefetch`，把该前缀覆盖到的、尚未入缓存的已降级 chunk 提交给一个单线程
+`HostWorkerPool`（`disk_restore_prefetch_pool`，有界 FIFO，容量 `kDiskRestorePrefetchQueueCapacity`）
+异步读出并写入 LRU 缓存。缓存受 `kDiskRestorePrefetchByteCap`（256 MiB）字节上限约束：越界时按 LRU
+淘汰最旧 image，单个超过上限的 image 直接不缓存（恢复时按未命中走磁盘读），故 host RAM 有界。
+预取池仅当磁盘层启用且 store 打开成功时构造，故磁盘层关闭/打开失败时预取自动 no-op，不新增任何
+公共配置项（沿用 `--disk-kv-dir`/`--disk-kv-gib`）。命中计数 `disk_restore_prefetch_hits` 为
+program 私有可观测量。
+
 扩展命中（归档内容 + 新后缀）只能匹配不超过归档 prompt 边界的前缀检查点，即分枝的内层检查点——
 端点检查点位于其后、落在生成 token 路径上，永不匹配。因此 state 压力 trim（§19）丢弃内层检查点时
 每个分枝保留最大的一个内层检查点：丢光内层检查点会使分枝对该命中模式不可匹配（降级后亦不可恢复），
@@ -1713,6 +1726,11 @@ chunk 与磁盘 chunk 走同一导入路径，磁盘 chunk 仅替换数据来源
 降级通过 `HostWorkerPool`（2 写线程、有界 FIFO 队列，容量 `kDiskDemotionQueueCapacity`）异步执行；
 plan/serve 路径从不阻塞在磁盘 I/O 上。plan 线程是唯一提交者、工作线程只会缩小队列，因此提交前
 `queued >= 容量` 的预检即可证明入队不阻塞；队列满时该分枝保持 host 常驻、稍后重试。
+
+恢复预取（§21.3）同样不阻塞：预取池（1 读线程、有界 FIFO，容量 `kDiskRestorePrefetchQueueCapacity`）
+由 plan 线程在计划最终化时非阻塞提交；队列满（磁盘远落后）或缓存被禁用时 `submit_disk_restore_prefetch`
+直接 no-op，恢复随即按未命中走同步磁盘读，正确性不受影响。预取池声明在 demotion 池与 `disk_kv_store`
+之后，析构顺序保证其在途/排队的预取读在 store 仍存活时被 join 排空，不存在悬空 store 指针。
 
 ### 21.6 选项与可观测性
 

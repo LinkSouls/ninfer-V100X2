@@ -62,6 +62,14 @@ constexpr std::uint64_t kDiskKvGdnStateTagXor = 0x5A5A5A5A5A5A5A5AULL;
 // it) and keeps demotion strictly non-blocking on the request path.
 constexpr std::size_t kDiskDemotionQueueCapacity = 64;
 
+// Bounded FIFO depth of the async restore-read prefetch queue and the host-RAM byte cap of the
+// prefetched-image cache. The plan thread is the only submitter, so a "queue not full" check
+// before submit is race-free and keeps prefetching strictly non-blocking on the request path. The
+// byte cap bounds the host RAM the prefetch cache can hold; a capped cache evicts least-recently
+// used images, and a miss simply falls back to a disk read (no correctness impact).
+constexpr std::size_t kDiskRestorePrefetchQueueCapacity = 32;
+constexpr std::uint64_t kDiskRestorePrefetchByteCap = 256ULL * 1024 * 1024; // 256 MiB
+
 std::array<std::int32_t, 3> prompt_rope_position(const PreparedPromptData& prompt,
                                                  std::uint32_t token) {
     const std::size_t tokens = prompt.token_ids.size();
@@ -597,6 +605,12 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in,
             // Two writer threads keep demotion I/O off the plan/serve path; the bounded queue
             // simply backlogs (the branch stays host-resident) when the disk falls behind.
             disk_demotion_pool = std::make_unique<HostWorkerPool>(2, kDiskDemotionQueueCapacity);
+            // One reader thread prefetches demoted-chunk images ahead of a restore, off the
+            // plan/serve path. The bounded queue backlogs (the restore then reads from disk on
+            // demand) when the disk falls behind; the byte cap bounds the host-RAM cache.
+            disk_restore_prefetch_pool =
+                std::make_unique<HostWorkerPool>(1, kDiskRestorePrefetchQueueCapacity);
+            disk_restore_prefetch_byte_cap = kDiskRestorePrefetchByteCap;
             // Separate content-addressed store for the GDN endpoint state images, under a
             // subdirectory so the KV store's slot geometry is untouched (pre-existing KV
             // directories stay openable). Slots are sized to the full endpoint image. A GDN-store
@@ -1787,6 +1801,99 @@ void ProgramImplCore::reap_disk_demotions() {
     }
 }
 
+// Submits a prefetch of the demoted chunks of `archive` covered by `base` pages into the
+// prefetch cache, off the plan/serve path. The plan thread is the only submitter, so the
+// "queue not full" check is race-free and keeps this strictly non-blocking: a full queue (the
+// disk is far behind) or a disabled cache is a no-op, and the restore then reads from disk on
+// demand. A chunk already in the cache is skipped (no redundant read). The reader thread reads
+// each covered demoted chunk through the disk store and inserts the image into the bounded LRU
+// cache (evicting least-recently-used images past the byte cap).
+void ProgramImplCore::submit_disk_restore_prefetch(const ArchivedPrefix& archive,
+                                                   std::uint32_t base) {
+    if (disk_restore_prefetch_pool == nullptr || disk_restore_prefetch_byte_cap == 0 ||
+        disk_kv_store == nullptr) {
+        return;
+    }
+    if (disk_restore_prefetch_pool->snapshot().queued >= kDiskRestorePrefetchQueueCapacity) {
+        return;
+    }
+    const auto pages = prefix_page_count(base);
+    // Collect the covered demoted chunks that are not already cached, so the reader thread does
+    // not re-read an image a prior prefetch (or a restore) already placed in the cache.
+    std::vector<std::shared_ptr<const PrefixKVChunk>> to_prefetch;
+    {
+        std::lock_guard lock(disk_restore_prefetch.mutex);
+        for (const auto& chunk : archive.chunks) {
+            if (chunk->first_page >= pages) { break; }
+            if (!chunk->demoted.load(std::memory_order_relaxed)) { continue; }
+            if (disk_restore_prefetch.index.contains(chunk->disk_identity)) { continue; }
+            to_prefetch.push_back(chunk);
+        }
+    }
+    if (to_prefetch.empty()) { return; }
+    // Fire-and-forget: prefetched images land in the bounded LRU cache (the observable state);
+    // the restore path checks the cache on demand and falls back to a disk read on a miss, so
+    // the future is intentionally not reaped. The (void) cast satisfies submit()'s [[nodiscard]].
+    (void)disk_restore_prefetch_pool->submit(
+        [store = disk_kv_store.get(), chunks = std::move(to_prefetch), device_count = device_count,
+         self = this, cap = disk_restore_prefetch_byte_cap] {
+            auto image_bytes = [](const DiskChunkImage& image) {
+                std::uint64_t bytes = 0;
+                for (const auto& plane : image.text) { bytes += plane.size(); }
+                for (const auto& plane : image.backend) { bytes += plane.size(); }
+                return bytes;
+            };
+            for (const auto& chunk : chunks) {
+                const std::size_t expected = 4 + std::size_t(device_count) *
+                    (8 + std::size_t(chunk->pages) * self->disk_kv_text_page_bytes +
+                     std::size_t(chunk->backend_pages) * self->disk_kv_backend_page_bytes);
+                std::vector<std::byte> buffer(expected);
+                store->advise_read(chunk->disk_identity);
+                if (!store->read(chunk->disk_identity, buffer)) { continue; }
+                DiskChunkImage image;
+                if (!deserialize_disk_chunk_payload(buffer, device_count, image)) { continue; }
+                std::lock_guard lock(self->disk_restore_prefetch.mutex);
+                auto& cache = self->disk_restore_prefetch;
+                if (cache.index.contains(chunk->disk_identity)) { continue; } // raced: already cached
+                const std::uint64_t bytes = image_bytes(image);
+                // Evict least-recently-used images (the list back) until the new image fits the
+                // cap. A single image larger than the whole cap is simply not cached (the restore
+                // reads it from disk); it can never grow the cache past the cap.
+                while (cache.bytes + bytes > cap && !cache.lru.empty()) {
+                    const auto& victim = cache.lru.back();
+                    cache.bytes -= image_bytes(victim.second);
+                    cache.index.erase(victim.first);
+                    cache.lru.pop_back();
+                }
+                if (bytes > cap) { continue; }
+                cache.lru.push_front({chunk->disk_identity, std::move(image)});
+                cache.index.emplace(cache.lru.front().first, cache.lru.begin());
+                cache.bytes += bytes;
+            }
+        });
+}
+
+// Consumes a prefetched image for `identity`, evicting it from the cache. Returns false on a
+// miss (the caller then reads the chunk from the disk store). A hit counts a disk read avoided.
+bool ProgramImplCore::take_disk_restore_prefetch(const DiskKVIdentity& identity,
+                                                 DiskChunkImage& out) {
+    std::lock_guard lock(disk_restore_prefetch.mutex);
+    auto it = disk_restore_prefetch.index.find(identity);
+    if (it == disk_restore_prefetch.index.end()) { return false; }
+    auto& node = *it->second;
+    // Account for the consumed image's bytes before moving it out, so the cap accounting stays
+    // exact (a consumed image no longer counts against the cap).
+    std::uint64_t bytes = 0;
+    for (const auto& plane : node.second.text) { bytes += plane.size(); }
+    for (const auto& plane : node.second.backend) { bytes += plane.size(); }
+    disk_restore_prefetch.bytes -= bytes;
+    out = std::move(node.second);
+    disk_restore_prefetch.index.erase(it);
+    disk_restore_prefetch.lru.erase(it->second);
+    ++disk_restore_prefetch_hits;
+    return true;
+}
+
 // 3.3/3.4: reads every demoted chunk of `archive` covered by `base` pages back from the disk
 // store. `out` aligns with archive.chunks (host-resident chunks get an empty image). Returns
 // false when any read fails (missing identity, torn slot, CRC or identity mismatch); the store
@@ -1809,6 +1916,9 @@ bool ProgramImplCore::load_disk_restore_images(const ArchivedPrefix& archive, st
         // reads here; the caller aborts the prefill lane (no recompute) and the executor
         // completes the request as cancelled.
         if (cancelled.load(std::memory_order_acquire)) { return false; }
+        // Prefetch hit: a background reader already read this chunk's image into the cache, so
+        // consume it (no disk read on the restore path). A miss falls through to the disk read.
+        if (take_disk_restore_prefetch(chunk->disk_identity, out[index])) { continue; }
         // The disk payload is the FULL chunk (demotion granularity); the restore import below
         // slices the covered page prefix out of it, exactly as it does for host images.
         const std::size_t expected = 4 + std::size_t(device_count) *

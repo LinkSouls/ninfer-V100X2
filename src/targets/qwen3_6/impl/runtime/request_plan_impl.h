@@ -423,6 +423,13 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
     // fall back to a full (multi-step) prefill, so it must retain the prefill lane even when it
     // projects no suffix (reusable == prompt), matching the worst-case projection above.
     plan->summary.may_degrade_to_full_prefill = disk_restore_planned;
+    // Prefetch the demoted-chunk images this disk restore will need, off the plan/serve path, so
+    // the restore read (load_disk_restore_images) is served from the bounded cache instead of
+    // issuing a disk read per chunk. Non-blocking: a full queue or a disabled cache is a no-op and
+    // the restore falls back to on-demand disk reads. The plan thread is the only submitter.
+    if (disk_restore_planned) {
+        submit_disk_restore_prefetch(*plan->archived_prefix, plan->reuse_base);
+    }
     return RequestPlan(std::move(plan));
 }
 
