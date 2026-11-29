@@ -8,13 +8,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -287,6 +292,32 @@ struct DiskKVStore::Impl {
     // every path (read, write, index rebuild, GDN sub-store included).
     std::byte* io_buf = nullptr;
 
+    // ---- A1: concurrent I/O (buffer pool + dedicated I/O thread pool) ---------------------
+    // Enabled only by Options::concurrent_io; the delivered path leaves these empty.
+    bool concurrent_io = false;
+    std::uint32_t max_inflight = 8;
+    // Aligned buffer pool: one slot_size buffer per in-flight transfer (io_buf is buffer 0). A
+    // transfer is pinned to a buffer for the duration of its pread/pwrite, so several aligned
+    // O_DIRECT transfers run concurrently (queue depth up to max_inflight).
+    std::vector<std::byte*> io_buffers; // size max_inflight; io_buffers[0] == io_buf
+    std::mutex pool_mutex;
+    std::vector<std::size_t> pool_free; // free buffer indices (all of them at open)
+    // Observable concurrent in-flight transfer count (current + relaxed running peak).
+    std::atomic<std::uint64_t> in_flight{0};
+    std::atomic<std::uint64_t> in_flight_peak{0};
+    // Dedicated I/O thread pool: bulk reads/writes submit per-transfer tasks here so a
+    // multi-chunk restore runs at queue depth up to max_inflight.
+    std::mutex io_work_mutex;
+    std::condition_variable io_work_available;
+    std::deque<std::function<void()>> io_work;
+    std::vector<std::thread> io_threads;
+    bool io_stopping = false;
+
+    // ---- A2: index-persistence decoupling -------------------------------------------------
+    bool decoupled_index_flush = false;
+    std::uint64_t index_flush_interval = 16;
+    std::uint64_t writes_since_flush   = 0;
+
     std::mutex mutex;
     std::string last_error;
 
@@ -300,6 +331,11 @@ struct DiskKVStore::Impl {
     std::unordered_map<std::uint32_t, Lru::iterator> lru_pos; // slot -> Lru position
     std::vector<DiskKVIdentity> slot_identity;
     std::vector<bool> slot_in_use;
+    // Per-slot in-flight transfer count (A1): a slot mid-transfer is pinned, so LRU eviction and
+    // free_slot skip it until the transfer releases the pin. Every access is under the meta lock,
+    // so a plain counter (not atomic) is sufficient. Zero everywhere in the delivered (serial)
+    // path.
+    std::vector<std::uint32_t> slot_inflight;
     std::vector<std::uint32_t> free_slots;
     std::set<DiskKVIdentity> protected_;
     std::uint64_t stamp = 0; // monotonic recency counter; zero means "never used"
@@ -328,6 +364,7 @@ struct DiskKVStore::Impl {
     bool evict_oldest_locked() {
         for (const auto& [last_used, slot] : lru) {
             (void)last_used;
+            if (slot_inflight[slot] != 0) { continue; }
             if (protected_.count(slot_identity[slot]) != 0) { continue; }
             free_slot(slot);
             ++stats.evictions;
@@ -352,7 +389,24 @@ struct DiskKVStore::Impl {
             last_error = "index atomic replace failed: " + index_path;
             return false;
         }
+        ++stats.index_flushes;
         return true;
+    }
+
+    // A2: bounded-cadence index persistence. The caller (a data write) has already updated the
+    // in-memory index under the meta lock; this flushes it to disk only when the write-count
+    // threshold is reached, so a single write does not pay a full index rewrite + fsync. The
+    // on-disk index may lag, but a missing/stale index is always recoverable by scanning the
+    // self-describing slot headers (magic + CRC), so no content is lost. Close always flushes.
+    void flush_index_cadence_locked() {
+        if (!decoupled_index_flush) {
+            (void)flush_index_locked(); // delivered behavior: per-write persistence
+            return;
+        }
+        if (++writes_since_flush >= index_flush_interval) {
+            writes_since_flush = 0;
+            (void)flush_index_locked();
+        }
     }
 
     // Scans every slot header and keeps only entries whose magic and CRC verify.
@@ -363,6 +417,7 @@ struct DiskKVStore::Impl {
         lru_pos.clear();
         slot_identity.assign(slot_count, DiskKVIdentity{});
         slot_in_use.assign(slot_count, false);
+        slot_inflight.assign(slot_count, 0);
         free_slots.clear();
         std::uint64_t max_last_used = 0;
         for (std::size_t slot = 0; slot < slot_count; ++slot) {
@@ -406,6 +461,7 @@ struct DiskKVStore::Impl {
         lru_pos.clear();
         slot_identity.assign(slot_count, DiskKVIdentity{});
         slot_in_use.assign(slot_count, false);
+        slot_inflight.assign(slot_count, 0);
         free_slots.clear();
         for (std::size_t i = 0; i < record.entries.size(); ++i) {
             const auto& [identity, slot] = record.entries[i];
@@ -421,23 +477,278 @@ struct DiskKVStore::Impl {
         }
         stamp = record.max_stamp;
     }
+
+    // ---- A1: buffer pool + I/O thread pool lifecycle ---------------------------------------
+
+    // Allocates io_buf (buffer 0) and, when the concurrent path is on, the rest of the aligned
+    // buffer pool (one slot_size buffer per in-flight transfer) plus the free list.
+    bool alloc_buffers() {
+        if (::posix_memalign(reinterpret_cast<void**>(&io_buf), 4096, slot_size) != 0) { return false; }
+        io_buffers.push_back(io_buf); // buffer 0 is always present
+        if (!concurrent_io) {
+            pool_free.push_back(0); // single-buffer pool so do_one_read/read_bulk work serially
+            return true;
+        }
+        for (std::uint32_t i = 1; i < max_inflight; ++i) {
+            std::byte* buffer = nullptr;
+            if (::posix_memalign(reinterpret_cast<void**>(&buffer), 4096, slot_size) != 0) { return false; }
+            io_buffers.push_back(buffer);
+        }
+        pool_free.resize(max_inflight);
+        for (std::uint32_t i = 0; i < max_inflight; ++i) { pool_free[i] = i; }
+        return true;
+    }
+    void free_buffers() {
+        for (auto* buffer : io_buffers) {
+            if (buffer != nullptr) { ::free(buffer); }
+        }
+        io_buffers.clear();
+        io_buf = nullptr;
+    }
+    // Starts the dedicated I/O thread pool (A1). Threads idle on the work queue until a bulk
+    // read/write submits per-transfer tasks; the pool size (== max_inflight) is the queue-depth
+    // cap a bulk operation can reach.
+    void start_io_pool() {
+        if (!concurrent_io) { return; }
+        io_threads.reserve(max_inflight);
+        for (std::uint32_t i = 0; i < max_inflight; ++i) {
+            io_threads.emplace_back([this] {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock lock(io_work_mutex);
+                        io_work_available.wait(lock, [this] { return io_stopping || !io_work.empty(); });
+                        if (io_stopping && io_work.empty()) { return; }
+                        task = std::move(io_work.front());
+                        io_work.pop_front();
+                    }
+                    task();
+                }
+            });
+        }
+    }
+    void acquire_pool_buffer(std::size_t& index) {
+        std::lock_guard lock(pool_mutex);
+        index  = pool_free.back();
+        pool_free.pop_back();
+    }
+    void release_pool_buffer(std::size_t index) {
+        std::lock_guard lock(pool_mutex);
+        pool_free.push_back(index);
+    }
+
+    // A1: one aligned read outside the single-global lock. The meta lock is held only for the
+    // index lookup and the pin/unpin + LRU update; the pread itself runs with the slot pinned
+    // (in-flight), so several aligned transfers are in flight at once (queue depth > 1).
+    bool do_one_read(const DiskKVIdentity& identity, std::span<std::byte> out) {
+        std::uint32_t slot = 0;
+        std::uint64_t base = 0;
+        {
+            std::lock_guard lock(mutex);
+            const auto existing = index.find(identity);
+            if (existing == index.end()) {
+                ++stats.read_failures;
+                last_error = "disk KV identity is not resident";
+                return false;
+            }
+            slot = existing->second.slot;
+            base = static_cast<std::uint64_t>(slot) * slot_size;
+            ++slot_inflight[slot]; // pin the slot (plain counter; every access is under the meta lock)
+        }
+        // Count this transfer as in flight (observable queue depth): the serial path is exactly one
+        // transfer at a time (peak 1); the concurrent path runs up to max_inflight at once (peak > 1).
+        const std::uint64_t now_in_flight = in_flight.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::uint64_t peak = in_flight_peak.load(std::memory_order_relaxed);
+        while (now_in_flight > peak &&
+               !in_flight_peak.compare_exchange_weak(peak, now_in_flight, std::memory_order_relaxed)) {}
+        bool ok = false;
+        // The pool buffer must stay pinned for the whole transfer+consume window: it is released
+        // only after the payload has been copied out, so a concurrent transfer can never clobber it
+        // mid-read (a released-and-reused buffer would corrupt the header parse / CRC / memcpy).
+        std::size_t buffer_index = 0;
+        acquire_pool_buffer(buffer_index);
+        std::byte* buffer = io_buffers[buffer_index];
+        const bool transfer_ok =
+            ::pread(data_fd, buffer, static_cast<std::size_t>(slot_size), static_cast<off_t>(base)) ==
+            static_cast<ssize_t>(slot_size);
+        {
+            std::lock_guard lock(mutex);
+            if (!transfer_ok) {
+                free_slot(slot);
+                (void)flush_index_cadence_locked();
+                ++stats.read_failures;
+                last_error = "disk KV slot read failed";
+            } else {
+                detail::DiskKvSlotHeader head;
+                const bool verified =
+                    parse_slot_header_span(std::span<const std::byte>(buffer, kDiskKvHeaderBytes), head) &&
+                    head.magic == detail::kDiskKvSlotMagic && head.lo == identity.lo &&
+                    head.hi == identity.hi && head.tag == identity.tag &&
+                    head.frontier == identity.frontier;
+                if (!verified) {
+                    free_slot(slot);
+                    (void)flush_index_cadence_locked();
+                    ++stats.read_failures;
+                    ++stats.identity_mismatches;
+                    last_error = "disk KV slot failed identity verification";
+                } else if (head.payload_len > payload_capacity || head.payload_len > out.size()) {
+                    free_slot(slot);
+                    (void)flush_index_cadence_locked();
+                    ++stats.read_failures;
+                    last_error = "disk KV payload length is inconsistent";
+                } else if (detail::disk_kv_crc32c(buffer + kDiskKvHeaderBytes, head.payload_len) != head.crc) {
+                    free_slot(slot);
+                    (void)flush_index_cadence_locked();
+                    ++stats.read_failures;
+                    ++stats.crc_mismatches;
+                    last_error = "disk KV payload CRC mismatch";
+                } else {
+                    std::memcpy(out.data(), buffer + kDiskKvHeaderBytes, head.payload_len);
+                    ++stamp;
+                    move_lru(slot, stamp);
+                    auto existing = index.find(identity);
+                    if (existing != index.end()) { existing->second.last_used = stamp; }
+                    ++stats.reads;
+                    stats.bytes_read += head.payload_len;
+                    ok = true;
+                }
+            }
+            --slot_inflight[slot]; // unpin the slot
+        }
+        release_pool_buffer(buffer_index); // release only after the payload has been consumed
+        in_flight.fetch_sub(1, std::memory_order_relaxed);
+        return ok;
+    }
+
+    // A1: one aligned write outside the single-global lock, mirroring do_one_read. The slot is
+    // pinned across the pwrite; the index is updated (and, per the A2 cadence, flushed) under the
+    // meta lock afterward.
+    bool do_one_write(const DiskKVIdentity& identity, std::span<const std::byte> data) {
+        if (identity.empty()) {
+            ++stats.write_failures;
+            last_error = "disk KV identity is empty";
+            return false;
+        }
+        if (data.size() > payload_capacity) {
+            ++stats.write_failures;
+            last_error = "disk KV payload of " + std::to_string(data.size()) +
+                         " bytes exceeds the slot capacity of " +
+                         std::to_string(payload_capacity) + " bytes";
+            return false;
+        }
+        std::uint32_t slot = 0;
+        std::string header_buf;
+        std::uint64_t write_stamp = 0; // the recency stamp this write claims (used consistently)
+        {
+            std::lock_guard lock(mutex);
+            const auto existing = index.find(identity);
+            if (existing != index.end()) {
+                slot = existing->second.slot;
+            } else {
+                if (free_slots.empty() && !evict_oldest_locked()) {
+                    ++stats.write_failures;
+                    last_error = "disk KV store is full and every in-use slot is protected";
+                    return false;
+                }
+                slot = free_slots.back();
+                free_slots.pop_back();
+            }
+            ++stamp;
+            write_stamp = stamp;
+            detail::DiskKvSlotHeader header{};
+            header.magic       = detail::kDiskKvSlotMagic;
+            header.lo          = identity.lo;
+            header.hi          = identity.hi;
+            header.tag         = identity.tag;
+            header.frontier    = identity.frontier;
+            header.crc         = detail::disk_kv_crc32c(data.data(), data.size());
+            header.last_used   = write_stamp;
+            header.payload_len = static_cast<std::uint32_t>(data.size());
+            if (!serialize_slot_header(header, header_buf)) {
+                ++stats.write_failures;
+                last_error = "slot header serialization failed";
+                return false;
+            }
+            ++slot_inflight[slot]; // pin the slot (plain counter; every access is under the meta lock)
+        }
+        const std::uint64_t base = static_cast<std::uint64_t>(slot) * slot_size;
+        // Count this transfer as in flight (serial one at a time; concurrent up to N at once).
+        const std::uint64_t now_in_flight = in_flight.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::uint64_t peak = in_flight_peak.load(std::memory_order_relaxed);
+        while (now_in_flight > peak &&
+               !in_flight_peak.compare_exchange_weak(peak, now_in_flight, std::memory_order_relaxed)) {}
+        bool ok = false;
+        {
+            std::size_t buffer_index = 0;
+            acquire_pool_buffer(buffer_index);
+            std::byte* buffer = io_buffers[buffer_index];
+            std::memset(buffer, 0, slot_size);
+            std::memcpy(buffer, header_buf.data(), header_buf.size());
+            if (data.size() > 0) { std::memcpy(buffer + kDiskKvHeaderBytes, data.data(), data.size()); }
+            const bool transfer_ok =
+                ::pwrite(data_fd, buffer, static_cast<std::size_t>(slot_size), static_cast<off_t>(base)) ==
+                static_cast<ssize_t>(slot_size);
+            release_pool_buffer(buffer_index);
+            std::lock_guard lock(mutex);
+            if (!transfer_ok) {
+                free_slot(slot);
+                (void)flush_index_cadence_locked();
+                ++stats.write_failures;
+                last_error = "disk KV slot write failed";
+            } else {
+                move_lru(slot, write_stamp);
+                slot_identity[slot] = identity;
+                slot_in_use[slot]   = true;
+                index[identity]     = Entry{slot, write_stamp};
+                ++stats.writes;
+                stats.bytes_written += data.size();
+                flush_index_cadence_locked(); // A2: per-write persistence
+                ok = true;
+            }
+            --slot_inflight[slot]; // unpin the slot
+        }
+        in_flight.fetch_sub(1, std::memory_order_relaxed);
+        return ok;
+    }
+
+    // A1: submit one read as an I/O-pool task and block until it completes (used by read_bulk).
+    void run_read_task(const DiskKVIdentity& identity, std::span<std::byte> out, std::atomic<bool>& failed) {
+        if (!do_one_read(identity, out)) { failed.store(true, std::memory_order_relaxed); }
+    }
 };
 
 DiskKVStore::DiskKVStore(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 DiskKVStore::~DiskKVStore() {
+    // Close-time index flush (A2): the delivered path flushes per write, the decoupled path defers
+    // to here, so a short-lived process never loses the in-memory LRU stamps to a slot-header
+    // rebuild (identity set is unaffected either way).
     {
         std::lock_guard lock(impl_->mutex);
         (void)impl_->flush_index_locked();
     }
+    // Stop and join the dedicated I/O thread pool (A1) before freeing the buffer pool and fd the
+    // threads transfer through.
+    if (impl_->concurrent_io) {
+        {
+            std::lock_guard lock(impl_->io_work_mutex);
+            impl_->io_stopping = true;
+        }
+        impl_->io_work_available.notify_all();
+        for (auto& thread : impl_->io_threads) {
+            if (thread.joinable()) { thread.join(); }
+        }
+    }
     if (impl_->data_fd >= 0) { ::close(impl_->data_fd); }
-    if (impl_->io_buf != nullptr) { ::free(impl_->io_buf); }
+    for (auto* buffer : impl_->io_buffers) {
+        if (buffer != nullptr) { ::free(buffer); }
+    }
 }
 
 DiskKVStore::OpenStatus
 DiskKVStore::open(const std::filesystem::path& dir, std::uint32_t kv_format,
                   std::size_t max_payload_bytes, std::size_t capacity_bytes,
-                  std::unique_ptr<DiskKVStore>& out) {
+                  std::unique_ptr<DiskKVStore>& out, const DiskKVStoreOptions& options) {
     auto fail = [&out](std::string message) -> OpenStatus {
         out.reset();
         return OpenStatus{false, std::move(message)};
@@ -463,6 +774,10 @@ DiskKVStore::open(const std::filesystem::path& dir, std::uint32_t kv_format,
     impl->slot_count     = slot_count;
     impl->payload_capacity = slot_size - kDiskKvHeaderBytes;
     impl->capacity_bytes = slot_count * slot_size;
+    impl->concurrent_io          = options.concurrent_io;
+    impl->max_inflight           = options.max_inflight < 1 ? 8 : options.max_inflight;
+    impl->decoupled_index_flush  = options.decoupled_index_flush;
+    impl->index_flush_interval   = options.index_flush_interval < 1 ? 16 : options.index_flush_interval;
     impl->data_path      = (dir / "ninfer_disk_kv.dat").string();
     impl->index_path     = (dir / "ninfer_disk_kv.idx").string();
     impl->meta_path      = (dir / "ninfer_disk_kv.meta").string();
@@ -502,7 +817,7 @@ DiskKVStore::open(const std::filesystem::path& dir, std::uint32_t kv_format,
             return fail("cannot open disk KV data file with O_DIRECT (direct I/O unsupported on "
                         "this filesystem), tier disabled: " + impl->data_path);
         }
-        if (::posix_memalign(reinterpret_cast<void**>(&impl->io_buf), 4096, impl->slot_size) != 0) {
+        if (!impl->alloc_buffers()) {
             ::close(impl->data_fd);
             impl->data_fd = -1;
             return fail("cannot allocate the disk KV aligned I/O buffer");
@@ -542,7 +857,7 @@ DiskKVStore::open(const std::filesystem::path& dir, std::uint32_t kv_format,
             return fail("cannot create disk KV data file with O_DIRECT (direct I/O unsupported on "
                         "this filesystem), tier disabled: " + impl->data_path);
         }
-        if (::posix_memalign(reinterpret_cast<void**>(&impl->io_buf), 4096, impl->slot_size) != 0) {
+        if (!impl->alloc_buffers()) {
             ::close(impl->data_fd);
             impl->data_fd = -1;
             (void)::unlink(impl->data_path.c_str());
@@ -564,19 +879,33 @@ DiskKVStore::open(const std::filesystem::path& dir, std::uint32_t kv_format,
         std::lock_guard lock(impl->mutex);
         IndexRecord record;
         std::string buf;
-        if (read_whole_file(impl->index_path, buf) && parse_index(buf, impl->slot_count, record)) {
+        // The fast path trusts the index only when it is complete: in the delivered (per-write
+        // flush) mode the on-disk index always matches the slot contents, so a structurally valid
+        // index is adopted as-is. In the decoupled mode the index is explicitly permitted to lag
+        // (bounded-cadence + close-time flush), so a structurally valid index may still be stale
+        // (fewer entries than the slots actually present); it is never trusted, and the store
+        // always reconciles by scanning the self-describing slot headers (magic + CRC). That is the
+        // "a missing/stale index is recoverable by scanning slot headers" guarantee the decoupled
+        // mode advertises: no recently-written slot is lost to a lagging index.
+        if (!impl->decoupled_index_flush &&
+            read_whole_file(impl->index_path, buf) && parse_index(buf, impl->slot_count, record)) {
             impl->adopt_index(record); // fast path: the index is complete and structurally valid
         } else {
-            // Slow one-shot path: the index is missing or corrupt; rebuild it from the
-            // self-describing slot headers (magic + CRC gate) and persist it atomically.
+            // Slow one-shot path: the index is missing, corrupt, or (decoupled) permitted to lag;
+            // rebuild it from the self-describing slot headers (magic + CRC gate) and persist it
+            // atomically.
             impl->refresh_index_locked();
         }
     }
+    impl->start_io_pool(); // A1: the dedicated I/O threads are idle until a bulk transfer submits
     out = std::unique_ptr<DiskKVStore>(new DiskKVStore(std::move(impl)));
     return OpenStatus{true, {}};
 }
 
 bool DiskKVStore::write(const DiskKVIdentity& identity, std::span<const std::byte> data) {
+    if (impl_->concurrent_io) {
+        return impl_->do_one_write(identity, data); // A1: pinned-slot, pool-buffer, lock-split write
+    }
     std::lock_guard lock(impl_->mutex);
     if (identity.empty()) {
         ++impl_->stats.write_failures;
@@ -640,11 +969,14 @@ bool DiskKVStore::write(const DiskKVIdentity& identity, std::span<const std::byt
     impl_->index[identity]     = Impl::Entry{slot, impl_->stamp};
     ++impl_->stats.writes;
     impl_->stats.bytes_written += data.size();
-    (void)impl_->flush_index_locked();
+    (void)impl_->flush_index_cadence_locked(); // A2: per-write (delivered) or bounded-cadence
     return true;
 }
 
 bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out) {
+    if (impl_->concurrent_io) {
+        return impl_->do_one_read(identity, out); // A1: pinned-slot, pool-buffer, lock-split read
+    }
     std::lock_guard lock(impl_->mutex);
     const auto existing = impl_->index.find(identity);
     if (existing == impl_->index.end()) {
@@ -659,7 +991,7 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
     if (::pread(impl_->data_fd, impl_->io_buf, static_cast<std::size_t>(impl_->slot_size),
                 static_cast<off_t>(base)) != static_cast<ssize_t>(impl_->slot_size)) {
         impl_->free_slot(slot);
-        (void)impl_->flush_index_locked();
+        (void)impl_->flush_index_cadence_locked();
         ++impl_->stats.read_failures;
         impl_->last_error = "disk KV slot read failed";
         return false;
@@ -672,7 +1004,7 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
         // Torn header or foreign content: report as missing, drop only this slot, keep every
         // other identity.
         impl_->free_slot(slot);
-        (void)impl_->flush_index_locked();
+        (void)impl_->flush_index_cadence_locked();
         ++impl_->stats.read_failures;
         ++impl_->stats.identity_mismatches;
         impl_->last_error = "disk KV slot failed identity verification";
@@ -680,7 +1012,7 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
     }
     if (head.payload_len > impl_->payload_capacity || head.payload_len > out.size()) {
         impl_->free_slot(slot);
-        (void)impl_->flush_index_locked();
+        (void)impl_->flush_index_cadence_locked();
         ++impl_->stats.read_failures;
         impl_->last_error = "disk KV payload length is inconsistent";
         return false;
@@ -689,7 +1021,7 @@ bool DiskKVStore::read(const DiskKVIdentity& identity, std::span<std::byte> out)
     const auto* payload = impl_->io_buf + kDiskKvHeaderBytes;
     if (detail::disk_kv_crc32c(payload, payload_len) != head.crc) {
         impl_->free_slot(slot);
-        (void)impl_->flush_index_locked();
+        (void)impl_->flush_index_cadence_locked();
         ++impl_->stats.read_failures;
         ++impl_->stats.crc_mismatches;
         impl_->last_error = "disk KV payload CRC mismatch";
@@ -718,6 +1050,60 @@ void DiskKVStore::advise_read(const DiskKVIdentity& identity) const {
                           static_cast<off_t>(impl_->slot_size), POSIX_FADV_WILLNEED);
 }
 
+bool DiskKVStore::read_bulk(const std::vector<DiskKVIdentity>& identities,
+                            const std::vector<std::span<std::byte>>& outputs) {
+    if (identities.empty()) { return true; }
+    if (outputs.size() != identities.size()) {
+        return false;
+    }
+    // Serial path (delivered behavior): read the batch one at a time.
+    if (!impl_->concurrent_io) {
+        bool all_ok = true;
+        for (std::size_t i = 0; i < identities.size(); ++i) {
+            if (!impl_->do_one_read(identities[i], outputs[i])) { all_ok = false; }
+        }
+        return all_ok;
+    }
+    // Concurrent path (A1): submit every transfer to the dedicated I/O pool so the batch runs at
+    // queue depth up to max_inflight; block until all complete. The pool's thread count (==
+    // max_inflight) caps the number of simultaneously in-flight aligned transfers.
+    std::atomic<bool> any_failed{false};
+    std::atomic<int> remaining{static_cast<int>(identities.size())};
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    for (std::size_t i = 0; i < identities.size(); ++i) {
+        const DiskKVIdentity id = identities[i];
+        auto out_span = outputs[i];
+        auto task = [this, id, out_span, &any_failed, &remaining, &done_mutex, &done_cv] {
+            if (!impl_->do_one_read(id, out_span)) {
+                any_failed.store(true, std::memory_order_relaxed);
+            }
+            int left = remaining.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (left == 0) {
+                std::lock_guard lock(done_mutex);
+                done_cv.notify_all();
+            }
+        };
+        {
+            std::lock_guard lock(impl_->io_work_mutex);
+            impl_->io_work.push_back(std::move(task));
+        }
+        impl_->io_work_available.notify_one();
+    }
+    {
+        std::unique_lock lock(done_mutex);
+        done_cv.wait(lock, [&] { return remaining.load(std::memory_order_acquire) == 0; });
+    }
+    return !any_failed.load();
+}
+
+std::uint64_t DiskKVStore::in_flight_count() const noexcept {
+    return impl_->in_flight.load(std::memory_order_relaxed);
+}
+std::uint64_t DiskKVStore::in_flight_peak() const noexcept {
+    return impl_->in_flight_peak.load(std::memory_order_relaxed);
+}
+
 bool DiskKVStore::contains(const DiskKVIdentity& identity) const {
     std::lock_guard lock(impl_->mutex);
     return impl_->index.count(identity) != 0;
@@ -738,7 +1124,7 @@ bool DiskKVStore::evict_oldest() {
         impl_->last_error = "no evictable disk KV slot";
         return false;
     }
-    (void)impl_->flush_index_locked();
+    (void)impl_->flush_index_cadence_locked(); // A2: per-write (delivered) or bounded-cadence
     return true;
 }
 
@@ -781,7 +1167,7 @@ bool DiskKVStore::erase(const DiskKVIdentity& identity) {
     impl_->index.erase(existing);
     impl_->free_slot(existing->second.slot);
     impl_->protected_.erase(identity);
-    (void)impl_->flush_index_locked();
+    (void)impl_->flush_index_cadence_locked(); // A2: per-write (delivered) or bounded-cadence
     return true;
 }
 

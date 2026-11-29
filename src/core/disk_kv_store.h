@@ -27,6 +27,14 @@ struct DiskKvTierConfig {
     std::filesystem::path dir; // empty => tier disabled
     std::size_t capacity_bytes = 0;
 
+    // Optional read-side concurrency enhancements (all internal, all default OFF: with the
+    // existing configuration -- tier off, 1 GiB, serial chunk reads, per-write index flush --
+    // the disk layer behaves exactly as delivered). See the DiskKVStoreOptions they map to.
+    bool concurrent_io          = false; // A1: aligned buffer pool + concurrent in-flight transfers
+    std::uint32_t io_inflight   = 8;     // A1: max concurrent in-flight transfers (queue depth cap)
+    bool decoupled_index_flush  = false; // A2: index persistence decoupled from per-write fsync
+    std::uint64_t index_flush_interval = 16; // A2: bounded-cadence write-count threshold
+
     [[nodiscard]] bool enabled() const noexcept { return !dir.empty() && capacity_bytes > 0; }
 };
 
@@ -103,6 +111,7 @@ struct DiskKVStats {
     std::uint64_t identity_mismatches  = 0; // reads dropped on a header/identity mismatch
     std::uint64_t evictions            = 0; // LRU slots evicted to make room
     std::uint64_t index_rebuilds       = 0; // full slot-scan index rebuilds (open recovery)
+    std::uint64_t index_flushes        = 0; // index-file persistences (per-write, or bounded-cadence)
     std::uint64_t bytes_written        = 0; // payload bytes written
     std::uint64_t bytes_read           = 0; // payload bytes read
 };
@@ -119,6 +128,31 @@ struct DiskKVStats {
 // torn slot is a read miss, never corruption). When the data file cannot be opened with O_DIRECT
 // (filesystem without direct I/O), `open` fails with a distinct reason and the tier starts
 // disabled; there is no silent buffered fallback.
+// Optional read-side concurrency enhancements for the disk tier. All fields default to OFF, which
+// selects the delivered behavior (single aligned buffer, a single lock, a single in-flight
+// transfer, and a per-write index flush). Enabling them changes only the I/O path, never the slot
+// layout, the content identity / CRC contract, the LRU semantics, or the demotion no-discard
+// contract. Declared at namespace scope (not nested in DiskKVStore) so a `DiskKVStoreOptions{}`
+// default argument is a complete type at the point of the `open` declaration.
+struct DiskKVStoreOptions {
+    // A1: use an aligned buffer pool (one slot_size buffer per in-flight transfer) and a
+    // dedicated I/O thread pool so multiple aligned O_DIRECT transfers are in flight at once
+    // (NVMe queue depth > 1). Off => the single-buffer / single-lock / single-in-flight path.
+    bool concurrent_io    = false;
+    // A1: cap on the number of concurrent in-flight transfers (the buffer-pool and thread-pool
+    // size). Must be >= 1; it bounds the queue depth a bulk read can reach.
+    std::uint32_t max_inflight = 8;
+    // A2: decouple index persistence from the per-write path. Off => every write, eviction,
+    // and erase atomically rewrites + fsyncs the index (the delivered durability). On => the
+    // index is persisted on a bounded cadence (every `index_flush_interval` writes) and on
+    // close; the on-disk index may lag, but a missing/stale index is always recoverable by
+    // scanning the self-describing slot headers (magic + CRC), so no data is lost.
+    bool decoupled_index_flush = false;
+    // A2: the bounded-cadence write-count threshold for index persistence (flush every N
+    // writes, plus a close-time flush). Ignored unless decoupled_index_flush is set.
+    std::uint64_t index_flush_interval = 16;
+};
+
 class DiskKVStore {
 public:
     struct OpenStatus {
@@ -133,10 +167,12 @@ public:
     // multiple of 4 KiB, header included); `capacity_bytes` bounds the data file, slot-aligned
     // downward. The data file is opened with O_DIRECT; when the filesystem does not support
     // direct I/O the open fails (with a reason naming O_DIRECT) and the caller starts the tier
-    // disabled -- there is no buffered fallback.
+    // disabled -- there is no buffered fallback. `options` selects the optional concurrency
+    // enhancements (see DiskKVStoreOptions); the default (all off) is the delivered behavior.
     [[nodiscard]] static OpenStatus
     open(const std::filesystem::path& dir, std::uint32_t kv_format, std::size_t max_payload_bytes,
-         std::size_t capacity_bytes, std::unique_ptr<DiskKVStore>& out);
+         std::size_t capacity_bytes, std::unique_ptr<DiskKVStore>& out,
+         const DiskKVStoreOptions& options = DiskKVStoreOptions{});
 
     ~DiskKVStore();
     DiskKVStore(const DiskKVStore&)            = delete;
@@ -160,6 +196,23 @@ public:
     // on kernels where direct reads bypass the page cache); no state changes, no-op for a
     // missing identity.
     void advise_read(const DiskKVIdentity& identity) const;
+
+    // Reads a batch of identities concurrently, copying each payload into the matching
+    // `outputs[i]` (which the caller pre-sizes to that identity's payload length). With
+    // Options::concurrent_io set the transfers run at queue depth up to max_inflight (several
+    // aligned O_DIRECT reads in flight at once, so the wall clock grows sub-linearly in the
+    // batch); without it the batch is read serially. Blocks until every transfer completes.
+    // Returns false when any read fails; the failed slot is dropped (magic/CRC/identity check)
+    // while every other identity is filled, mirroring read(). A missing identity leaves its
+    // output untouched and counts as a failure.
+    bool read_bulk(const std::vector<DiskKVIdentity>& identities,
+                   const std::vector<std::span<std::byte>>& outputs);
+    // Current number of data transfers in flight (0 when idle). Observable so a caller can
+    // confirm the concurrent path is running at queue depth > 1.
+    [[nodiscard]] std::uint64_t in_flight_count() const noexcept;
+    // Peak concurrent in-flight transfers observed since open (a relaxed running maximum); 0 in
+    // the serial (non-concurrent) path, > 1 only when the concurrent path has actually run.
+    [[nodiscard]] std::uint64_t in_flight_peak() const noexcept;
 
     [[nodiscard]] bool contains(const DiskKVIdentity& identity) const;
     // Refreshes the recency stamp of a resident identity (in-memory; it persists with the next

@@ -9,14 +9,18 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <thread>
 #include <vector>
+#include <chrono>
+#include <string>
 
 namespace {
 
@@ -33,6 +37,7 @@ int failures = 0;
 
 using ninfer::DiskKVIdentity;
 using ninfer::DiskKVStore;
+using ninfer::DiskKVStoreOptions;
 
 DiskKVIdentity make_id(std::uint64_t lo, std::uint32_t frontier = 1) {
     return DiskKVIdentity{lo, lo ^ 0x9E3779B97F4A7C15ULL, 42, frontier};
@@ -96,10 +101,28 @@ MetaInfo read_meta_file(const std::filesystem::path& dir) {
     return info;
 }
 
+// Reads a whole file into a string (binary). Used to capture the on-disk index bytes so a
+// stale-index reopen test can restore the lagging index over the exact close-time one.
+bool read_whole_file_bytes(const std::filesystem::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { return false; }
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
 std::unique_ptr<DiskKVStore> open_store(const std::filesystem::path& dir, std::uint32_t format,
                                         std::size_t payload, std::size_t capacity, std::string& error) {
     std::unique_ptr<DiskKVStore> store;
     const auto status = DiskKVStore::open(dir, format, payload, capacity, store);
+    error = status.error;
+    return status.ok ? std::move(store) : nullptr;
+}
+
+std::unique_ptr<DiskKVStore> open_store_opts(const std::filesystem::path& dir, std::uint32_t format,
+                                             std::size_t payload, std::size_t capacity,
+                                             const DiskKVStoreOptions& options, std::string& error) {
+    std::unique_ptr<DiskKVStore> store;
+    const auto status = DiskKVStore::open(dir, format, payload, capacity, store, options);
     error = status.error;
     return status.ok ? std::move(store) : nullptr;
 }
@@ -692,9 +715,219 @@ void test_cold_recoverable_frontier() {
               [s = empty_store.get()](const DiskKVIdentity& id) { return s->contains(id); }) == 0);
 }
 
+// Task 1.3: with Options::concurrent_io the bulk read runs at queue depth up to max_inflight, so
+// more than one aligned O_DIRECT transfer is in flight at once. The relaxed running-peak counter
+// only exceeds 1 when the concurrent path has actually overlapped two or more transfers.
+void test_concurrent_inflight() {
+    const auto dir = test_dir("concurrent");
+    std::string error;
+    const std::size_t payload = 64 * 1024;
+    const std::size_t slot = (48 + payload + 4095) & ~std::size_t(4095);
+    constexpr std::size_t kBatch = 128; // well above the 8-thread pool so transfers overlap
+    ninfer::DiskKVStoreOptions opts;
+    opts.concurrent_io = true;
+    opts.max_inflight  = 8;
+    auto store = open_store_opts(dir, 1, payload, kBatch * slot, opts, error);
+    CHECK(store != nullptr);
+    if (store == nullptr) { std::cerr << "  open: " << error << std::endl; return; }
+
+    std::vector<DiskKVIdentity> ids;
+    std::vector<std::vector<std::byte>> payloads;
+    for (std::size_t i = 0; i < kBatch; ++i) {
+        ids.push_back(make_id(i + 1));
+        payloads.push_back(make_payload(i + 1, payload));
+        CHECK(store->write(ids[i], {payloads[i].data(), payloads[i].size()}));
+    }
+    // Keep a pristine copy as the expected read-back, then use `payloads` as the output buffer.
+    std::vector<std::vector<std::byte>> expected = payloads;
+    std::vector<std::span<std::byte>> outputs;
+    for (std::size_t i = 0; i < kBatch; ++i) {
+        std::fill(payloads[i].begin(), payloads[i].end(), std::byte{0});
+        outputs.push_back({payloads[i].data(), payloads[i].size()});
+    }
+    // Concurrent bulk read: the 8-thread I/O pool runs the batch at queue depth up to 8, so the
+    // observed peak in-flight transfer count exceeds 1, and every transfer has completed (count 0)
+    // once read_bulk returns.
+    CHECK(store->read_bulk(ids, outputs));
+    CHECK(store->in_flight_peak() > 1);
+    CHECK(store->in_flight_count() == 0);
+    for (std::size_t i = 0; i < kBatch; ++i) {
+        CHECK(payloads[i] == expected[i]);
+    }
+    // The serial (delivered) path runs one transfer at a time: the peak in-flight count is exactly 1
+// (never 2+), in contrast to the concurrent path's > 1.
+    const auto serial_dir = test_dir("concurrent_serial");
+    auto serial = open_store(serial_dir, 1, payload, kBatch * slot, error);
+    CHECK(serial != nullptr);
+    if (serial != nullptr) {
+        for (std::size_t i = 0; i < kBatch; ++i) {
+            CHECK(serial->write(ids[i], {expected[i].data(), expected[i].size()}));
+        }
+        std::vector<std::span<std::byte>> souts;
+        for (std::size_t i = 0; i < kBatch; ++i) { souts.push_back({payloads[i].data(), payloads[i].size()}); }
+        CHECK(serial->read_bulk(ids, souts));
+        CHECK(serial->in_flight_peak() == 1);
+    }
+}
+
+// Task 3.2: with Options::decoupled_index_flush the on-disk index may lag the slot contents
+// (bounded-cadence + close-time flush), so a stale index must be recoverable by scanning the
+// self-describing slot headers. Two sub-cases: (a) the index file is missing entirely, and
+// (b) the index file is present but stale (fewer entries than the slots actually written) -- the
+// crash-before-close state the decoupled mode produces. Both must recover the full identity set.
+void test_decoupled_index_rebuild() {
+    const std::size_t payload = 64 * 1024;
+    const std::size_t slot = (48 + payload + 4095) & ~std::size_t(4095);
+    constexpr std::size_t kCount = 8;
+    ninfer::DiskKVStoreOptions opts;
+    opts.decoupled_index_flush = true;
+    opts.index_flush_interval  = 1024; // far above kCount, so no cadence flush fires on these writes
+
+    // (a) missing index: write kCount slots, close (close-time flush persists an exact index),
+    // delete the index file, reopen -- the rebuild path must recover every identity.
+    {
+        const auto dir = test_dir("decoupled_missing");
+        std::string error;
+        auto store = open_store_opts(dir, 1, payload, kCount * slot, opts, error);
+        CHECK(store != nullptr);
+        if (store == nullptr) { std::cerr << "  open: " << error << std::endl; return; }
+        std::vector<std::vector<std::byte>> payloads;
+        for (std::size_t i = 0; i < kCount; ++i) {
+            payloads.push_back(make_payload(i + 1, payload));
+            CHECK(store->write(make_id(i + 1), {payloads[i].data(), payloads[i].size()}));
+        }
+        store.reset(); // close-time flush
+        std::error_code ec;
+        std::filesystem::remove(index_file(dir), ec);
+        store = open_store_opts(dir, 1, payload, kCount * slot, opts, error);
+        CHECK(store != nullptr);
+        if (store == nullptr) { std::cerr << "  reopen: " << error << std::endl; return; }
+        CHECK(store->stats().index_rebuilds == 1);
+        CHECK(store->active_pages() == kCount);
+        for (std::size_t i = 0; i < kCount; ++i) {
+            auto readback = payloads[i];
+            CHECK(store->read(make_id(i + 1), {readback.data(), readback.size()}));
+            CHECK(readback == payloads[i]);
+        }
+    }
+
+    // (b) stale index: capture the lagging on-disk index (written before the kCount writes),
+    // restore it over the exact close-time index, and reopen -- the decoupled open must NOT adopt
+    // the stale index; it must rebuild from the slot headers and recover every identity.
+    {
+        const auto dir = test_dir("decoupled_stale");
+        std::string error;
+        auto store = open_store_opts(dir, 1, payload, kCount * slot, opts, error);
+        CHECK(store != nullptr);
+        if (store == nullptr) { std::cerr << "  open: " << error << std::endl; return; }
+        // The freshly-created store has a 0-entry on-disk index. Capture it: this is exactly the
+        // lagging index that survives a crash before the close-time flush.
+        std::string stale_index;
+        CHECK(read_whole_file_bytes(index_file(dir), stale_index));
+        std::vector<std::vector<std::byte>> payloads;
+        for (std::size_t i = 0; i < kCount; ++i) {
+            payloads.push_back(make_payload(i + 1, payload));
+            CHECK(store->write(make_id(i + 1), {payloads[i].data(), payloads[i].size()}));
+        }
+        // No cadence flush fired (kCount < interval), so the on-disk index is still the stale
+        // 0-entry capture. Closing flushes an exact index; restore the stale one to simulate the
+        // crash-before-close on-disk state.
+        store.reset();
+        {
+            std::ofstream out(index_file(dir), std::ios::binary | std::ios::trunc);
+            out.write(stale_index.data(), static_cast<std::streamsize>(stale_index.size()));
+        }
+        store = open_store_opts(dir, 1, payload, kCount * slot, opts, error);
+        CHECK(store != nullptr);
+        if (store == nullptr) { std::cerr << "  reopen: " << error << std::endl; return; }
+        // The stale index (0 entries) must not be adopted: the decoupled open rebuilds from the
+        // slot headers and recovers all kCount identities.
+        CHECK(store->stats().index_rebuilds == 1);
+        CHECK(store->active_pages() == kCount);
+        for (std::size_t i = 0; i < kCount; ++i) {
+            auto readback = payloads[i];
+            CHECK(store->read(make_id(i + 1), {readback.data(), readback.size()}));
+            CHECK(readback == payloads[i]);
+        }
+    }
+}
+
 } // namespace
 
-int main() {
+// T1 store-level microbenchmark (task 2.2 read throughput, task 3.3 demotion write rate). Run
+// with `ninfer_disk_kv_store_test --bench`. Zero GPU: pure CPU + NVMe/O_DIRECT. The store is the
+// change's "operator", so operator-level I/O throughput is judged here, not end-to-end.
+void bench_store() {
+    using namespace std::chrono;
+    const std::size_t payload  = 1u << 20;  // 1 MiB per chunk (a realistic demoted KV chunk)
+    const std::size_t capacity = 512u << 20; // 512 MiB store
+    auto now = [] { return steady_clock::now(); };
+    auto ms_between = [](const time_point<steady_clock>& a, const time_point<steady_clock>& b) {
+        return duration_cast<duration<double, std::milli>>(b - a).count();
+    };
+
+    // --- Task 2.2: read throughput, queue depth 1 (serial read) vs 8 (concurrent read_bulk) ---
+    std::cout << "### T1 store read throughput (payload=1MiB, store=512MiB)\n";
+    std::cout << "chunks  serial_ms  serial_GB/s  conc8_ms  conc8_GB/s  speedup\n";
+    for (const int chunks : {16, 32, 64, 128}) {
+        const auto dir = test_dir("bench_read");
+        std::unique_ptr<DiskKVStore> sstore;
+        if (!DiskKVStore::open(dir, 1, payload, capacity, sstore).ok) { std::cerr << "open failed\n"; continue; }
+        std::vector<DiskKVIdentity> ids;
+        std::vector<std::vector<std::byte>> payloads;
+        for (int i = 0; i < chunks; ++i) {
+            ids.push_back(make_id(1000 + i));
+            payloads.push_back(make_payload(1000 + i, payload));
+            if (!sstore->write(ids[i], payloads[i])) { std::cerr << "write failed\n"; break; }
+        }
+        std::vector<std::span<std::byte>> outs;
+        for (int i = 0; i < chunks; ++i) { outs.emplace_back(payloads[i].data(), payloads[i].size()); }
+        auto t0 = now();
+        for (int i = 0; i < chunks; ++i) { sstore->read(ids[i], outs[i]); }
+        auto t1 = now();
+        const double serial_ms = ms_between(t0, t1);
+        DiskKVStoreOptions copts;
+        copts.concurrent_io = true;
+        copts.max_inflight  = 8;
+        std::unique_ptr<DiskKVStore> cstore;
+        if (!DiskKVStore::open(dir, 1, payload, capacity, cstore, copts).ok) { std::cerr << "copen failed\n"; continue; }
+        t0 = now();
+        cstore->read_bulk(ids, outs);
+        t1 = now();
+        const double conc_ms = ms_between(t0, t1);
+        const double bytes = double(chunks) * double(payload);
+        std::cout << chunks << "  " << serial_ms << "  " << bytes / 1e9 / (serial_ms / 1000.0)
+                  << "  " << conc_ms << "  " << bytes / 1e9 / (conc_ms / 1000.0)
+                  << "  " << (serial_ms / conc_ms) << "x\n";
+    }
+
+    // --- Task 3.3: demotion write rate, index flush coupled (per-write) vs decoupled ---
+    std::cout << "\n### T1 store demotion write rate (payload=1MiB, 64 writes)\n";
+    for (const bool decoupled : {false, true}) {
+        const auto dir = test_dir(decoupled ? "bench_write_dec" : "bench_write_cpl");
+        DiskKVStoreOptions wo;
+        wo.decoupled_index_flush = decoupled;
+        wo.index_flush_interval  = 1024; // high threshold => no in-burst flush (close-time only)
+        std::unique_ptr<DiskKVStore> wstore;
+        if (!DiskKVStore::open(dir, 1, payload, capacity, wstore, wo).ok) { std::cerr << "open failed\n"; continue; }
+        const int writes = 64;
+        auto t0 = now();
+        for (int i = 0; i < writes; ++i) {
+            auto p = make_payload(5000 + i, payload);
+            wstore->write(make_id(5000 + i), p);
+        }
+        auto t1 = now();
+        const double ms = ms_between(t0, t1);
+        std::cout << (decoupled ? "decoupled  " : "coupled    ") << "  " << ms << " ms  "
+                  << (writes / (ms / 1000.0)) << " writes/s\n";
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--bench") {
+        bench_store();
+        return 0;
+    }
     test_digest();
     test_cold_recoverable_frontier();
     test_round_trip();
@@ -711,6 +944,8 @@ int main() {
     test_oversized_payload();
     test_reopen_fast_and_rebuild_paths();
     test_index_reader_sees_complete_files();
+    test_concurrent_inflight();
+    test_decoupled_index_rebuild();
     if (failures != 0) {
         std::cerr << failures << " disk KV store check(s) failed" << std::endl;
         return 1;
