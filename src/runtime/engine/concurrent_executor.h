@@ -939,6 +939,22 @@ private:
             slots_[lane].reset();
             invalidate_lane_plans(lane);
             complete_error(request, error);
+            // A data-level disk-tier restore fault is a property of the cached data, not of the
+            // shared execution unit: it is contained to this request (completed above) and must
+            // NOT latch the executor into unavailable (the 503-storm failure mode of an
+            // uncontained restore throw). The program converts every data-level fault to a full
+            // recompute before start_prefill_lane returns, so this classification is a
+            // defense-in-depth gate: if one ever escapes, the engine keeps serving. Engine-state
+            // failures (device errors, exhausted allocations, a Program state inconsistency)
+            // keep their fail-all semantics: rethrow to the worker loop.
+            bool data_level_disk_fault = false;
+            try {
+                std::rethrow_exception(error);
+            } catch (const ninfer::DiskRestoreDataFailure&) {
+                data_level_disk_fault = true;
+            } catch (...) {
+            }
+            if (data_level_disk_fault) { return AdmissionProgress::ControlProgress; }
             throw;
         }
         return AdmissionProgress::RanGpuUnit;

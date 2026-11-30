@@ -764,6 +764,45 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     }
     if (request_plan.archived_prefix) {
         std::vector<DiskChunkImage> disk_images;
+        // The full-recompute fallback for a data-level restore fault (a demoted chunk missing,
+        // torn, CRC/identity-mismatched, geometry-mismatched, or the GDN endpoint / checkpoint
+        // state image unavailable): the request still completes, via a full prefill; the store
+        // dropped only the failed slot, every other disk identity stays intact and restorable.
+        // A CANCELLED request gets no recompute: the lambda reports false and the caller returns
+        // a zero-progress step, letting the executor complete the request as cancelled (the lane
+        // is released there) -- this is also what bounds a wedged disk read to one in-flight
+        // slot: no further chunk reads are issued once cancellation is observed.
+        const auto full_reset_fallback = [&]() {
+            if (cancelled.load(std::memory_order_acquire)) { return false; }
+            ++disk_kv_restore_failures;
+            request_plan.archived_prefix.reset();
+            request_plan.reuse      = ReusePath::FullReset;
+            request_plan.reuse_base = 0;
+            request_plan.mtp_bridge = MtpBridgeMode::None;
+            request_plan.prepare_mtp = speculative_backend_ == SpeculativeBackend::Mtp;
+            if (prompt.identity.rewrite_checkpoint) {
+                request_plan.rewrite_checkpoint_action  = RewriteCheckpointAction::CaptureNew;
+                request_plan.rewrite_checkpoint_capture = *prompt.identity.rewrite_checkpoint;
+            } else {
+                request_plan.rewrite_checkpoint_action = RewriteCheckpointAction::Drop;
+                request_plan.rewrite_checkpoint_capture.reset();
+            }
+            request_plan.summary.reusable_prompt_tokens = 0;
+            return true;
+        };
+        const auto restore_with_fallback = [&](const ArchivedPrefix& archive) {
+            try {
+                restore_archived_prefix(sequence, archive, request_plan, &disk_images);
+                return true;
+            } catch (const DiskRestoreDataFailure&) {
+                // Data-level fault (backfill read failed, image geometry mismatch, missing
+                // checkpoint state image): contained to this request via the full recompute. It
+                // must never escape this function -- the executor would latch the whole engine on
+                // an uncontained data fault. False (cancelled) means the caller returns a
+                // zero-progress step and the executor completes the request as cancelled.
+                return full_reset_fallback();
+            }
+        };
         if (load_disk_restore_images(*request_plan.archived_prefix, request_plan.reuse_base,
                                      disk_images, cancelled)) {
             const auto& spec = *request_plan.archived_prefix;
@@ -783,55 +822,17 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                     auto image = std::shared_ptr<std::byte[]>(new std::byte[gdn_image.size()]);
                     std::copy(gdn_image.begin(), gdn_image.end(), image.get());
                     checkpoint.image = std::move(image);
-                    restore_archived_prefix(sequence, archive, request_plan, &disk_images);
+                    if (!restore_with_fallback(archive)) { return runtime::PrefillStepResult{}; }
                 } else {
-                    // The GDN endpoint was unavailable (missing, torn, CRC/identity mismatch): fall
-                    // back to a full recompute so the request still completes; the store dropped
-                    // only the failed slot, every other disk identity stays intact. A CANCELLED
-                    // request gets no recompute: return a zero-progress step and let the executor
-                    // complete it as cancelled (the lane is released there).
-                    if (cancelled.load(std::memory_order_acquire)) { return runtime::PrefillStepResult{}; }
-                    ++disk_kv_restore_failures;
-                    request_plan.archived_prefix.reset();
-                    request_plan.reuse      = ReusePath::FullReset;
-                    request_plan.reuse_base = 0;
-                    request_plan.mtp_bridge = MtpBridgeMode::None;
-                    request_plan.prepare_mtp = speculative_backend_ == SpeculativeBackend::Mtp;
-                    if (prompt.identity.rewrite_checkpoint) {
-                        request_plan.rewrite_checkpoint_action  = RewriteCheckpointAction::CaptureNew;
-                        request_plan.rewrite_checkpoint_capture = *prompt.identity.rewrite_checkpoint;
-                    } else {
-                        request_plan.rewrite_checkpoint_action = RewriteCheckpointAction::Drop;
-                        request_plan.rewrite_checkpoint_capture.reset();
-                    }
-                    request_plan.summary.reusable_prompt_tokens = 0;
+                    if (!full_reset_fallback()) { return runtime::PrefillStepResult{}; }
                 }
             } else {
-                restore_archived_prefix(sequence, spec, request_plan, &disk_images);
+                if (!restore_with_fallback(spec)) { return runtime::PrefillStepResult{}; }
             }
         } else {
-            // 3.4: a demoted chunk was unavailable (missing, torn, CRC/identity mismatch, or the
-            // demotion write not yet complete). Fall back to a full recompute so the request
-            // still completes; the store dropped only the failed slot, every other disk identity
-            // stays intact and restorable. A CANCELLED request gets no recompute: return a
-            // zero-progress step and let the executor complete it as cancelled (the lane is
-            // released there) -- this is also what bounds a wedged disk read to one in-flight
-            // slot: no further chunk reads are issued once cancellation is observed.
-            if (cancelled.load(std::memory_order_acquire)) { return runtime::PrefillStepResult{}; }
-            ++disk_kv_restore_failures;
-            request_plan.archived_prefix.reset();
-            request_plan.reuse      = ReusePath::FullReset;
-            request_plan.reuse_base = 0;
-            request_plan.mtp_bridge = MtpBridgeMode::None;
-            request_plan.prepare_mtp = speculative_backend_ == SpeculativeBackend::Mtp;
-            if (prompt.identity.rewrite_checkpoint) {
-                request_plan.rewrite_checkpoint_action  = RewriteCheckpointAction::CaptureNew;
-                request_plan.rewrite_checkpoint_capture = *prompt.identity.rewrite_checkpoint;
-            } else {
-                request_plan.rewrite_checkpoint_action = RewriteCheckpointAction::Drop;
-                request_plan.rewrite_checkpoint_capture.reset();
-            }
-            request_plan.summary.reusable_prompt_tokens = 0;
+            // A demoted chunk was unavailable (missing, torn, CRC/identity mismatch, or the
+            // demotion write not yet complete).
+            if (!full_reset_fallback()) { return runtime::PrefillStepResult{}; }
         }
     }
     if (request_plan.reuse != ReusePath::FullReset &&
@@ -1501,58 +1502,10 @@ std::uint64_t prefix_chunk_bytes(const PrefixKVChunk& chunk) noexcept {
     return bytes;
 }
 
-// Disk-tier chunk payload: a little-endian self-describing image of the chunk's per-rank
-// text/backend vectors (the first `device_count` ranks only):
-//   u32 rank_count | per rank: u32 text_len | text | u32 backend_len | backend
-// The exact shape restore imports per rank through import_page_prefix.
-std::vector<std::byte> serialize_disk_chunk_payload(const PrefixKVChunk& chunk,
-                                                   std::uint32_t device_count) {
-    const auto put_u32 = [](std::vector<std::byte>& out, std::uint32_t value) {
-        out.push_back(std::byte{static_cast<std::uint8_t>(value)});
-        out.push_back(std::byte{static_cast<std::uint8_t>(value >> 8)});
-        out.push_back(std::byte{static_cast<std::uint8_t>(value >> 16)});
-        out.push_back(std::byte{static_cast<std::uint8_t>(value >> 24)});
-    };
-    std::vector<std::byte> out;
-    put_u32(out, device_count);
-    for (std::uint32_t rank = 0; rank < device_count; ++rank) {
-        put_u32(out, static_cast<std::uint32_t>(chunk.text[rank].size()));
-        out.insert(out.end(), chunk.text[rank].begin(), chunk.text[rank].end());
-        put_u32(out, static_cast<std::uint32_t>(chunk.backend[rank].size()));
-        out.insert(out.end(), chunk.backend[rank].begin(), chunk.backend[rank].end());
-    }
-    return out;
-}
+// The disk-tier chunk payload (de)serialization and the data-level image validation live in
+// "targets/qwen3_6/impl/runtime/disk_chunk_image.h" (detail namespace), shared with the
+// device-free unit tests.
 
-bool deserialize_disk_chunk_payload(std::span<const std::byte> payload, std::uint32_t device_count,
-                                    DiskChunkImage& out) {
-    const auto get_u32 = [](std::span<const std::byte> in, std::size_t& offset,
-                            std::uint32_t& value) {
-        if (offset + 4 > in.size()) { return false; }
-        value = static_cast<std::uint32_t>(in[offset]) |
-                static_cast<std::uint32_t>(in[offset + 1]) << 8 |
-                static_cast<std::uint32_t>(in[offset + 2]) << 16 |
-                static_cast<std::uint32_t>(in[offset + 3]) << 24;
-        offset += 4;
-        return true;
-    };
-    std::size_t offset = 0;
-    std::uint32_t rank_count = 0;
-    if (!get_u32(payload, offset, rank_count) || rank_count != device_count) { return false; }
-    out = DiskChunkImage{};
-    for (std::uint32_t rank = 0; rank < device_count; ++rank) {
-        std::uint32_t length = 0;
-        if (!get_u32(payload, offset, length) || offset + length > payload.size()) { return false; }
-        const auto text_span = payload.subspan(offset, length);
-        out.text[rank].assign(text_span.begin(), text_span.end());
-        offset += length;
-        if (!get_u32(payload, offset, length) || offset + length > payload.size()) { return false; }
-        const auto backend_span = payload.subspan(offset, length);
-        out.backend[rank].assign(backend_span.begin(), backend_span.end());
-        offset += length;
-    }
-    return offset == payload.size();
-}
 }
 
 void ProgramImplCore::trim_prefix_history() {
@@ -1844,14 +1797,15 @@ void ProgramImplCore::submit_disk_restore_prefetch(const ArchivedPrefix& archive
                 return bytes;
             };
             for (const auto& chunk : chunks) {
-                const std::size_t expected = 4 + std::size_t(device_count) *
-                    (8 + std::size_t(chunk->pages) * self->disk_kv_text_page_bytes +
-                     std::size_t(chunk->backend_pages) * self->disk_kv_backend_page_bytes);
-                std::vector<std::byte> buffer(expected);
-                store->advise_read(chunk->disk_identity);
-                if (!store->read(chunk->disk_identity, buffer)) { continue; }
+                // Read + full data-level validation (identity/CRC, payload shape, page geometry)
+                // in one step; a geometry-mismatched image is never cached, so a poisoned LRU
+                // entry can never reach import_page_prefix.
                 DiskChunkImage image;
-                if (!deserialize_disk_chunk_payload(buffer, device_count, image)) { continue; }
+                if (!load_disk_chunk_image(store, *chunk, device_count,
+                                           self->disk_kv_text_page_bytes,
+                                           self->disk_kv_backend_page_bytes, image)) {
+                    continue;
+                }
                 std::lock_guard lock(self->disk_restore_prefetch.mutex);
                 auto& cache = self->disk_restore_prefetch;
                 if (cache.index.contains(chunk->disk_identity)) { continue; } // raced: already cached
@@ -1873,12 +1827,14 @@ void ProgramImplCore::submit_disk_restore_prefetch(const ArchivedPrefix& archive
         });
 }
 
-// Consumes a prefetched image for `identity`, evicting it from the cache. Returns false on a
-// miss (the caller then reads the chunk from the disk store). A hit counts a disk read avoided.
-bool ProgramImplCore::take_disk_restore_prefetch(const DiskKVIdentity& identity,
-                                                 DiskChunkImage& out) {
+// Consumes a prefetched image for `chunk`, evicting it from the cache. A hit counts a disk read
+// avoided. The cached image is validated against the chunk's page geometry before it is handed
+// out: a geometry-mismatched entry is a data-level fault (it must never reach import_page_prefix),
+// so it is discarded with the entry and the call returns false, letting the caller fall back to
+// the disk read (which re-validates). Returns false on a miss likewise.
+bool ProgramImplCore::take_disk_restore_prefetch(const PrefixKVChunk& chunk, DiskChunkImage& out) {
     std::lock_guard lock(disk_restore_prefetch.mutex);
-    auto it = disk_restore_prefetch.index.find(identity);
+    auto it = disk_restore_prefetch.index.find(chunk.disk_identity);
     if (it == disk_restore_prefetch.index.end()) { return false; }
     auto& node = *it->second;
     // Account for the consumed image's bytes before moving it out, so the cap accounting stays
@@ -1886,6 +1842,14 @@ bool ProgramImplCore::take_disk_restore_prefetch(const DiskKVIdentity& identity,
     std::uint64_t bytes = 0;
     for (const auto& plane : node.second.text) { bytes += plane.size(); }
     for (const auto& plane : node.second.backend) { bytes += plane.size(); }
+    if (!disk_chunk_image_geometry_ok(node.second, chunk, device_count, disk_kv_text_page_bytes,
+                                      disk_kv_backend_page_bytes)) {
+        // Discard the mismatched entry (evict it) and let the caller fall back to the disk read.
+        disk_restore_prefetch.bytes -= bytes;
+        disk_restore_prefetch.index.erase(it);
+        disk_restore_prefetch.lru.erase(it->second);
+        return false;
+    }
     disk_restore_prefetch.bytes -= bytes;
     out = std::move(node.second);
     disk_restore_prefetch.index.erase(it);
@@ -1917,19 +1881,18 @@ bool ProgramImplCore::load_disk_restore_images(const ArchivedPrefix& archive, st
         // completes the request as cancelled.
         if (cancelled.load(std::memory_order_acquire)) { return false; }
         // Prefetch hit: a background reader already read this chunk's image into the cache, so
-        // consume it (no disk read on the restore path). A miss falls through to the disk read.
-        if (take_disk_restore_prefetch(chunk->disk_identity, out[index])) { continue; }
+        // consume it (no disk read on the restore path); the cached image is geometry-validated
+        // on consumption (a mismatched entry is discarded and the disk read below re-validates).
+        // A miss falls through to the disk read.
+        if (take_disk_restore_prefetch(*chunk, out[index])) { continue; }
         // The disk payload is the FULL chunk (demotion granularity); the restore import below
-        // slices the covered page prefix out of it, exactly as it does for host images.
-        const std::size_t expected = 4 + std::size_t(device_count) *
-            (8 + std::size_t(chunk->pages) * disk_kv_text_page_bytes +
-             std::size_t(chunk->backend_pages) * disk_kv_backend_page_bytes);
-        std::vector<std::byte> buffer(expected);
-        disk_kv_store->advise_read(chunk->disk_identity);
-        if (!disk_kv_store->read(chunk->disk_identity, buffer)) {
+        // slices the covered page prefix out of it, exactly as it does for host images. Read and
+        // validate at the data level (identity/CRC, payload shape, page geometry) in one step.
+        if (!load_disk_chunk_image(disk_kv_store.get(), *chunk, device_count,
+                                   disk_kv_text_page_bytes, disk_kv_backend_page_bytes,
+                                   out[index])) {
             return false;
         }
-        if (!deserialize_disk_chunk_payload(buffer, device_count, out[index])) { return false; }
     }
     return true;
 }
@@ -2151,7 +2114,7 @@ void ProgramImplCore::archive_prefix(SequenceState& sequence) {
 
 void ProgramImplCore::restore_archived_prefix(SequenceState& sequence, const ArchivedPrefix& archive,
                                                const RequestPlanImpl& plan,
-                                               const std::vector<DiskChunkImage>* disk_images) {
+                                               std::vector<DiskChunkImage>* disk_images) {
     const auto base = plan.reuse_base;
     sequence.kv.reset();
     reserve_sequence_kv(sequence, plan.text_kv_page_entitlement, plan.backend_kv_page_entitlement);
@@ -2180,6 +2143,31 @@ void ProgramImplCore::restore_archived_prefix(SequenceState& sequence, const Arc
     {
         std::lock_guard lock(disk_demotion_mutex);
         for (const auto* chunk : guard.chunks) { disk_restore_inflight.insert(chunk); }
+    }
+    // Single decision point -- the demotion/restore race window closes here. The loader
+    // (load_disk_restore_images) ran BEFORE this guard, so a chunk demoted in between is now
+    // observed demoted with an EMPTY image. While the guard is installed the demotion worker
+    // cannot release a guarded chunk's host bytes, and the on-disk payload of a given identity
+    // is immutable, so a synchronous read-back under the guard is well-defined: it either finds
+    // the chunk's payload or reports a data-level fault. A failed backfill read throws
+    // DiskRestoreDataFailure (the caller falls back to a full recompute; the executor must not
+    // latch on it).
+    if (disk_images != nullptr && disk_kv_store != nullptr) {
+        std::size_t index = 0;
+        for (const auto& chunk : archive.chunks) {
+            if (chunk->first_page >= pages) { break; }
+            if (chunk->demoted.load(std::memory_order_relaxed) &&
+                disk_chunk_image_empty((*disk_images)[index])) {
+                if (!load_disk_chunk_image(disk_kv_store.get(), *chunk, device_count,
+                                           disk_kv_text_page_bytes, disk_kv_backend_page_bytes,
+                                           (*disk_images)[index])) {
+                    throw DiskRestoreDataFailure(
+                        "disk restore backfill read failed for the chunk at page " +
+                        std::to_string(chunk->first_page));
+                }
+            }
+            ++index;
+        }
     }
     std::size_t chunk_index = 0;
     for (const auto& chunk : archive.chunks) {
@@ -2213,10 +2201,20 @@ void ProgramImplCore::restore_archived_prefix(SequenceState& sequence, const Arc
                                              (*backend_source)[rank], ctx.stream);
             }
         };
-        restore(sequence.kv->text, sequence.kv->backend, device, 0);
-        for (auto& peer : peers) {
-            restore(*sequence.kv->text_peers[peer->rank - 1],
-                    sequence.kv->backend_peers[peer->rank - 1], peer->device, peer->rank);
+        try {
+            restore(sequence.kv->text, sequence.kv->backend, device, 0);
+            for (auto& peer : peers) {
+                restore(*sequence.kv->text_peers[peer->rank - 1],
+                        sequence.kv->backend_peers[peer->rank - 1], peer->device, peer->rank);
+            }
+        } catch (const std::invalid_argument&) {
+            // The import's geometry gate fired: a chunk image whose page/byte shape does not match
+            // the allocation. That is a data-level fault (a bad restored image), not an
+            // engine-state one: the caller falls back to a full recompute and the executor must
+            // not latch on it.
+            throw DiskRestoreDataFailure(
+                "disk restore image geometry mismatch for the chunk at page " +
+                std::to_string(chunk->first_page));
         }
         ++chunk_index;
     }
@@ -2227,7 +2225,9 @@ void ProgramImplCore::restore_archived_prefix(SequenceState& sequence, const Arc
     const auto checkpoint = std::find_if(archive.checkpoints.begin(), archive.checkpoints.end(),
         [base](const auto& entry) { return entry.frontier == base; });
     if (checkpoint == archive.checkpoints.end()) {
-        throw std::logic_error("archived prefix state image is unavailable");
+        // A missing checkpoint state image is a data-level fault (the archive lost its state
+        // image), not an engine-state one: the caller falls back to a full recompute.
+        throw DiskRestoreDataFailure("archived prefix state image is unavailable");
     }
     sequence.prefix_checkpoints = {*checkpoint};
     sequence.execution_frontier = base;

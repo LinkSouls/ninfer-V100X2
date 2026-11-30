@@ -170,6 +170,10 @@ struct GenerationScript {
     // When set, decode_batch throws instead of licensing the token at this index. This is the
     // engine-scope leg: a Program/CUDA failure, not an output-session failure.
     int throw_at_decode_index = -1;
+    // When set, start_prefill_lane throws DiskRestoreDataFailure instead of licensing the first
+    // token: a data-level disk-tier restore fault (a missing/corrupt demoted chunk image). The
+    // executor must contain it to this request and keep serving -- it must NOT latch the engine.
+    bool throw_disk_restore_data_failure_in_prefill = false;
     std::shared_future<void> start_gate;
 };
 
@@ -244,6 +248,9 @@ public:
         state.script    = std::move(queued_.front());
         queued_.pop_front();
         if (state.script.start_gate.valid()) { state.script.start_gate.wait(); }
+        if (state.script.throw_disk_restore_data_failure_in_prefill) {
+            throw ninfer::DiskRestoreDataFailure("scripted data-level disk restore fault");
+        }
         state.lifecycle = Lifecycle::Prefilling;
         state.emitted   = 0;
         state.prefill_remaining = prompt.summary().prompt_tokens;
@@ -730,6 +737,34 @@ void test_engine_scope_failure_still_fails_all(const q36::Frontend& frontend,
            "a request after a device failure was not refused as unavailable");
 }
 
+// The disk-tier half of the boundary: a data-level restore fault (DiskRestoreDataFailure) is a
+// property of the cached data, not of the shared execution unit. It must fail exactly that
+// request and leave the Engine serving -- before the containment gate, an uncontained restore
+// throw reached worker_loop and latched the whole engine into "inference engine is unavailable"
+// (the 503 storm). An engine-scope device failure (the test above) must still fail all.
+void test_disk_restore_data_failure_is_contained(const q36::Frontend& frontend,
+                                                 const ninfer::DeviceContext& device) {
+    ScriptedInstance instance{.loaded  = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                              .program = std::make_unique<ScriptedProgram>(1),
+                              .request_memory         = {},
+                              .kv_capacity_resolution = {}};
+    instance.program->push_script(
+        GenerationScript{.tokens = {0}, .throw_disk_restore_data_failure_in_prefill = true});
+    instance.program->push_script(GenerationScript{.tokens = {0}});
+    ScriptedProgram& program = *instance.program;
+    Executor executor(instance, executor_options(), device);
+
+    const Outcome failed = run_request(executor, frontend, 1);
+    expect(!failed.ok, "a data-level disk restore fault did not fail its request");
+    expect(failed.error.find("scripted data-level disk restore fault") != std::string::npos,
+           "the failing request did not receive its own error");
+    expect(program.all_lanes_idle(), "a data-level disk restore fault left its lane active");
+
+    const Outcome next = run_request(executor, frontend, 1);
+    expect(next.ok && next.content == "x",
+           "the Engine stopped serving after a data-level disk restore fault");
+}
+
 void test_host_preparation_failure_releases_capacity(const q36::Frontend& frontend,
                                                      const ninfer::DeviceContext& device) {
     ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
@@ -832,6 +867,7 @@ int main() {
     test_request_scope_failure_is_isolated(frontend, device, true);
     test_request_scope_failure_is_isolated(frontend, device, false);
     test_engine_scope_failure_still_fails_all(frontend, device);
+    test_disk_restore_data_failure_is_contained(frontend, device);
     test_host_preparation_failure_releases_capacity(frontend, device);
     test_constraint_backend_guard(frontend, device);
     return failures == 0 ? 0 : 1;

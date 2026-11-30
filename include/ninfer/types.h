@@ -483,6 +483,18 @@ private:
     RequestErrorSource source_;
 };
 
+// A data-level fault in the optional disk KV tier's restore path: a page missing from the store,
+// a CRC/identity mismatch, a geometry-mismatched chunk image, or a missing checkpoint state
+// image. It is a property of the cached data, not of the shared execution unit: the request that
+// triggered the restore completes via a full recompute (or, for a cancelled request, as
+// cancelled), and the executor MUST NOT latch itself into unavailable on it. Engine-state
+// failures (device errors, exhausted allocations, Program state inconsistency) are NOT this
+// type and keep their fail-all semantics.
+class DiskRestoreDataFailure final : public std::logic_error {
+public:
+    explicit DiskRestoreDataFailure(std::string message) : std::logic_error(std::move(message)) {}
+};
+
 struct PromptSummary {
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;

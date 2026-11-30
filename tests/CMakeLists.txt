@@ -653,6 +653,19 @@ target_include_directories(ninfer_disk_kv_store_test PRIVATE
   ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME ninfer_disk_kv_store_test COMMAND ninfer_disk_kv_store_test)
 
+# The disk-tier chunk image validation is self-contained (host-side types + the disk store);
+# this test compiles the store source directly and links no library, the same self-contained
+# pattern as ninfer_disk_kv_store_test. It is the device-free T1 for the restore geometry gate
+# (a shape-mismatched image must be rejected at the data level, never reach the page import).
+add_executable(ninfer_disk_chunk_image_test
+  targets/qwen3_6/test_disk_chunk_image.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/disk_kv_store.cpp)
+target_include_directories(ninfer_disk_chunk_image_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src
+  ${PROJECT_SOURCE_DIR}/include
+  ${CUDAToolkit_INCLUDE_DIRS})
+add_test(NAME ninfer_disk_chunk_image_test COMMAND ninfer_disk_chunk_image_test)
+
 # Apply after all registrations, including aliases with their own ENVIRONMENT property.
 # CUDA performs physical-to-logical ordinal mapping for every test and its child processes.
 # An empty cache value leaves a caller-provided CUDA_VISIBLE_DEVICES unchanged.

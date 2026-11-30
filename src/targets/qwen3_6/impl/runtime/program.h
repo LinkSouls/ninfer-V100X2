@@ -13,6 +13,7 @@
 
 #include "targets/qwen3_6/impl/runtime/layouts.h"
 #include "targets/qwen3_6/impl/runtime/dflash_context.h"
+#include "targets/qwen3_6/impl/runtime/disk_chunk_image.h"
 #include "targets/qwen3_6/impl/runtime/linear_state_slots.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
 #include "targets/qwen3_6/impl/runtime/text_context.h"
@@ -157,33 +158,9 @@ struct SequenceKVBundle {
     std::array<std::optional<PagedKVAllocation>, kMaximumExecutionDevices - 1> backend_peers;
 };
 
-// Immutable host chunks form a persistent prefix tree. Descendants share only complete
-// chunks restored from this exact lineage; numerically recomputed prefixes never alias.
-struct PrefixKVChunk {
-    std::uint32_t first_page = 0;
-    std::uint32_t backend_pages = 0;
-    std::uint32_t pages = 0;
-    // Mutable only for the disk tier: chunks are shared through const handles, and the demotion
-    // worker releases the host payload (swap-with-empty) once the durable disk write succeeds.
-    // No other path mutates these vectors after archival.
-    mutable std::array<std::vector<std::byte>, kMaximumExecutionDevices> text;
-    mutable std::array<std::vector<std::byte>, kMaximumExecutionDevices> backend;
-    // Content identity for the optional disk tier: rolling (lo,hi) digest over the licensed
-    // ledger prefix up to this chunk's page-tail, the program tag, and the page-tail frontier
-    // (first_page + pages). Two chunks with equal identities carry equal payload bytes.
-    DiskKVIdentity disk_identity;
-    // Disk-tier demotion marker: set (by the demotion worker, through the const shared handle)
-    // once the chunk's payload is durably in the disk store and the host vectors above have been
-    // released. A demoted chunk is restored by reading its identity back from the store.
-    mutable std::atomic<bool> demoted = false;
-};
-
-// Decoded disk-tier image of one demoted chunk: the per-rank text/backend payload in exactly the
-// shape of PrefixKVChunk's host vectors, imported through the same import_page_prefix path.
-struct DiskChunkImage {
-    std::array<std::vector<std::byte>, kMaximumExecutionDevices> text;
-    std::array<std::vector<std::byte>, kMaximumExecutionDevices> backend;
-};
+// The disk-tier chunk image types (PrefixKVChunk, DiskChunkImage) and their serialization and
+// data-level validation live in "targets/qwen3_6/impl/runtime/disk_chunk_image.h" (detail
+// namespace), kept free of this header so the validation is unit-testable without a device.
 
 struct ArchivedPrefix {
     std::uint32_t frontier = 0;
@@ -484,9 +461,14 @@ public:
         }
     }
     void archive_prefix(SequenceState& sequence);
+    // `disk_images` is non-const because a chunk demoted between the loader and this import is
+    // observed demoted here with an empty image and is read back from the disk store into that
+    // slot under the disk_restore_inflight guard (the single decision point; see the
+    // implementation). Data-level restore faults throw DiskRestoreDataFailure (contained to the
+    // request by the caller), never engine-state exceptions.
     void restore_archived_prefix(SequenceState& sequence, const ArchivedPrefix& archive,
                                  const RequestPlanImpl& plan,
-                                 const std::vector<DiskChunkImage>* disk_images = nullptr);
+                                 std::vector<DiskChunkImage>* disk_images = nullptr);
     void trim_prefix_history();
 
     // Optional disk tier. `disk_kv_tag` is the program-level content-identity class (model/format/
@@ -574,9 +556,12 @@ public:
     // disabled cache, or a host-resident (non-demoted) chunk set is a no-op, in which case the
     // restore reads from disk on demand.
     void submit_disk_restore_prefetch(const ArchivedPrefix& archive, std::uint32_t base);
-    // Consumes a prefetched image for `identity` (evicting it from the cache). Returns false on a
-    // miss, in which case the caller reads the chunk from the disk store.
-    bool take_disk_restore_prefetch(const DiskKVIdentity& identity, DiskChunkImage& out);
+    // Consumes a prefetched image for `chunk` (evicting it from the cache). The cached image is
+    // validated against the chunk's page geometry before it is handed out: a geometry-mismatched
+    // entry is a data-level fault, it is discarded (evicted) and the call returns false so the
+    // caller falls back to the disk read, which re-validates. A mismatch must never reach
+    // import_page_prefix. Returns false on a miss likewise.
+    bool take_disk_restore_prefetch(const PrefixKVChunk& chunk, DiskChunkImage& out);
     // Observable count of restore attempts that fell back to full recompute because a demoted
     // chunk was unavailable (missing, torn, CRC/identity mismatch, or write not yet complete).
     std::uint64_t disk_kv_restore_failures = 0;
