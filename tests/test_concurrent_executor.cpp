@@ -193,12 +193,28 @@ public:
         return backend;
     }
 
-    // p12c interface conformance: a decode-ready (Active) scripted lane is MTP-decode-ready. The
-    // fake never models a desynced MTP lane, so the MTP isolation gate in run_decode_round is a
-    // no-op for the scripted tests. (The p12c MTP fix added this to the Program interface without
-    // updating this fake, which broke this test target's build; restored here.)
+    // MTP decode-ready predicate. A lane flagged desynced reports false so the executor's decode
+    // admission gate isolates its request (contained Unavailable) while the ready lanes keep
+    // serving -- the 503-storm resilience. `arm_auto_desync` fires the flag inside decode_batch
+    // (worker thread, mid-stream) so the desync needs no cross-thread coordination.
     [[nodiscard]] bool mtp_lane_decode_ready(std::uint32_t lane) const noexcept {
+        if (lane < ninfer::kMaximumConcurrency &&
+            desynced_lanes_[lane].load(std::memory_order_acquire)) {
+            return false;
+        }
         return lane < max_concurrency_ && lanes_[lane].lifecycle == Lifecycle::Active;
+    }
+
+    void desync_lane(std::uint32_t lane) noexcept {
+        if (lane < ninfer::kMaximumConcurrency) {
+            desynced_lanes_[lane].store(true, std::memory_order_release);
+        }
+    }
+
+    // When armed (batch number >= 1), desync `lane` inside the Nth (1-based) decode batch.
+    void arm_auto_desync(std::uint32_t decode_batch_number, std::uint32_t lane) noexcept {
+        auto_desync_lane_  = lane;
+        auto_desync_batch_.store(decode_batch_number, std::memory_order_release);
     }
 
     std::function<double(const ninfer::PreparationControl&)> media_preparation;
@@ -296,6 +312,11 @@ public:
     rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
                                            std::span<const rt::RoundBudget>) {
         trace_.push_back('D');
+        ++decode_batches_;
+        if (decode_batches_ == auto_desync_batch_.load(std::memory_order_acquire) &&
+            auto_desync_batch_.load(std::memory_order_acquire) != 0) {
+            desync_lane(auto_desync_lane_);
+        }
         batch_.clear();
         for (const std::uint32_t lane : lanes) {
             Lane& state = lanes_[lane];
@@ -413,6 +434,10 @@ private:
     std::vector<TokenId> batch_;
     std::size_t maximum_batch_rows_ = 0;
     std::string trace_;
+    std::array<std::atomic<bool>, ninfer::kMaximumConcurrency> desynced_lanes_{};
+    std::atomic<std::uint32_t> auto_desync_batch_{0};
+    std::uint32_t auto_desync_lane_ = 0;
+    std::size_t decode_batches_ = 0;
 };
 
 struct ScriptedPackage {
@@ -765,6 +790,53 @@ void test_disk_restore_data_failure_is_contained(const q36::Frontend& frontend,
            "the Engine stopped serving after a data-level disk restore fault");
 }
 
+// The 503-storm resilience, at executor level: in a multi-lane MTP decode batch a desynced lane
+// (MTP state no longer satisfying the decode-ready invariant) is isolated to a contained
+// per-request Unavailable; the ready lanes keep generating and the engine stays serviceable.
+// Before the decode admission gate, the desync throw escaped run_decode_round into the
+// worker's engine-scope catch and latched the whole executor, so every later request 503'd.
+void test_mtp_desync_lane_isolated_per_request(const q36::Frontend& frontend,
+                                               const ninfer::DeviceContext& device) {
+    ScriptedInstance instance{.loaded  = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                              .program = std::make_unique<ScriptedProgram>(2),
+                              .request_memory         = {},
+                              .kv_capacity_resolution = {}};
+    ScriptedProgram& program = *instance.program;
+    program.backend = ninfer::SpeculativeBackend::Mtp;
+    // Lane 1 desyncs inside the second decode batch, while both lanes are in flight.
+    program.arm_auto_desync(2, 1);
+    program.push_script(GenerationScript{.tokens = {0, 0, 0, 0}});
+    program.push_script(GenerationScript{.tokens = {0, 0, 0, 0}});
+    Executor executor(instance, executor_options(2), device);
+
+    Outcome healthy;
+    Outcome desynced;
+    try {
+        auto healthy_submission = submit_request(executor, frontend, 4);
+        auto desynced_submission = submit_request(executor, frontend, 4);
+        healthy                 = await(std::move(healthy_submission));
+        desynced                = await(std::move(desynced_submission));
+    } catch (const std::exception& error) {
+        ++failures;
+        std::cerr << "FAIL: desync multi-lane submission threw: " << error.what() << '\n';
+        return;
+    }
+
+    expect(program.maximum_batch_rows() >= 2,
+           "no decode batch ever carried two rows -- the desync gate was not exercised");
+    expect(!desynced.ok, "the desynced MTP lane's request did not fail");
+    expect(desynced.error.find("not decode-ready") != std::string::npos,
+           "the desynced lane did not receive its contained Unavailable error");
+    expect(healthy.ok && healthy.content.size() == 4,
+           "the ready MTP lane was disturbed by its neighbour's desync");
+    expect(program.all_lanes_idle(), "a lane was left active after MTP desync isolation");
+
+    // The engine must stay serviceable: a follow-up request completes normally.
+    program.push_script(GenerationScript{.tokens = {0}});
+    const Outcome followup = run_request(executor, frontend, 1);
+    expect(followup.ok, "the Engine stopped serving after an MTP lane desync (503-storm regression)");
+}
+
 void test_host_preparation_failure_releases_capacity(const q36::Frontend& frontend,
                                                      const ninfer::DeviceContext& device) {
     ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
@@ -850,6 +922,35 @@ void test_constraint_backend_guard(const q36::Frontend& frontend,
     }
 }
 
+// prefill_decode_rounds is bounded to 1..64 at executor construction (before the worker thread is
+// started, so a rejected bound leaves no dangling thread). The default is 1.
+void test_prefill_decode_rounds_validation(const q36::Frontend& frontend,
+                                           const ninfer::DeviceContext& device) {
+    const auto rejected_bound = [&](std::uint32_t rounds) {
+        ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                                  .program = std::make_unique<ScriptedProgram>(1),
+                                  .request_memory = {}, .kv_capacity_resolution = {}};
+        auto options = executor_options();
+        options.prefill_decode_rounds = rounds;
+        bool rejected = false;
+        try {
+            Executor executor(instance, options, device);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "prefill_decode_rounds out of 1..64 was not rejected");
+    };
+    rejected_bound(0);
+    rejected_bound(65);
+
+    // The default (1) and the inclusive upper bound (64) are both admitted.
+    ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                              .program = std::make_unique<ScriptedProgram>(1),
+                              .request_memory = {}, .kv_capacity_resolution = {}};
+    auto options = executor_options();
+    options.prefill_decode_rounds = 64;
+    { Executor executor(instance, options, device); }
+    expect(executor_options().prefill_decode_rounds == 1, "prefill_decode_rounds default is not 1");
+}
+
 } // namespace
 
 int main() {
@@ -868,7 +969,9 @@ int main() {
     test_request_scope_failure_is_isolated(frontend, device, false);
     test_engine_scope_failure_still_fails_all(frontend, device);
     test_disk_restore_data_failure_is_contained(frontend, device);
+    test_mtp_desync_lane_isolated_per_request(frontend, device);
     test_host_preparation_failure_releases_capacity(frontend, device);
     test_constraint_backend_guard(frontend, device);
+    test_prefill_decode_rounds_validation(frontend, device);
     return failures == 0 ? 0 : 1;
 }

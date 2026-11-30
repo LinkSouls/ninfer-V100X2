@@ -663,7 +663,7 @@ int test_tool_reference_degradation() {
 int test_thinking_and_sampling() {
     int failures                = 0;
     Json body                   = {{"model", "m"},
-                                   {"max_tokens", 8},
+                                   {"max_tokens", 2048},
                                    {"temperature", 0.3},
                                    {"top_p", 0.8},
                                    {"top_k", 40},
@@ -681,8 +681,25 @@ int test_thinking_and_sampling() {
     failures += check(!req.preserve_thinking.has_value(),
                       "Anthropic thinking.type unexpectedly enabled history preservation");
     const ninfer::RequestOptions options = to_request_options(req, default_server());
-    failures +=
-        check(options.execution.requested_output_tokens == 8, "max_tokens reaches Engine options");
+    failures += check(options.execution.requested_output_tokens == 2048 &&
+                          options.execution.thinking_budget == 1024,
+                      "output and thinking budgets reach Engine options");
+    Json undersized = body;
+    undersized["max_tokens"] = 1024;
+    failures += check(throws_api([&] { (void)parse_messages_request(undersized, default_limits()); }),
+                      "thinking budget must leave capacity for output");
+    // budget_tokens requires type == "enabled"; a disabled type carrying a budget is a 400.
+    Json disabled_budget = body;
+    disabled_budget["thinking"] = Json{{"type", "disabled"}, {"budget_tokens", 4096}};
+    failures += check(
+        throws_api([&] { (void)parse_messages_request(disabled_budget, default_limits()); }),
+        "thinking.budget_tokens with a non-enabled type was accepted");
+    // A budget below the 1024 floor is a 400 even when the type is enabled.
+    Json low_budget = body;
+    low_budget["thinking"] = Json{{"type", "enabled"}, {"budget_tokens", 512}};
+    failures += check(
+        throws_api([&] { (void)parse_messages_request(low_budget, default_limits()); }),
+        "a thinking.budget_tokens below the 1024 floor was accepted");
     failures += check(options.execution.sampling.temperature == 0.3F &&
                           options.execution.sampling.top_p == 0.8F &&
                           options.execution.sampling.top_k == 40 &&

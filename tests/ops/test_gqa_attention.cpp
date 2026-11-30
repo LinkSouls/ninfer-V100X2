@@ -1,6 +1,7 @@
 #include "core/arena.h"
 #include "core/paged_kv_cache.h"
 #include "ninfer/ops/gqa_attention.h"
+#include "ninfer/ops/sigmoid_mul.h"
 #include "ops/gqa_attention_fixture.h"
 #include "ops/op_tester.h"
 
@@ -292,7 +293,8 @@ int verify_invalid_columns_zero(const std::string& label, std::span<const std::u
 }
 
 int run_batch_case(const Geometry& geometry, DType dtype, const BatchAttentionCase& test_case,
-                   KvCacheStorage storage = KvCacheStorage::BFloat16) {
+                   KvCacheStorage storage = KvCacheStorage::BFloat16,
+                   bool volta_long_attention = false, bool verify_gate = false) {
     if (storage == KvCacheStorage::BFloat16) { storage = storage_for_dtype(dtype); }
     const std::int32_t batch = static_cast<std::int32_t>(test_case.contexts.size());
     if (batch <= 0 || test_case.valid_columns.size() != static_cast<std::size_t>(batch) ||
@@ -389,7 +391,8 @@ int run_batch_case(const Geometry& geometry, DType dtype, const BatchAttentionCa
     Tensor ttable_rows(dtable_rows.data(), DType::I32, {batch});
     Tensor tout(dout.data(), DType::BF16, {kHeadDim, geometry.q_heads, test_case.width, batch});
     const ops::GqaExecutionEnvelope envelope{static_cast<std::uint32_t>(maximum_visible),
-                                             static_cast<std::uint32_t>(maximum_visible)};
+                                             static_cast<std::uint32_t>(maximum_visible),
+                                             volta_long_attention};
     const std::size_t workspace_bytes = ops::gqa_attention_workspace_capacity_bytes(
         geometry.q_heads, dtype, envelope, batch, test_case.width, test_case.width);
     GuardedDeviceBuffer workspace_buffer(std::max<std::size_t>(workspace_bytes, 256));
@@ -411,6 +414,56 @@ int run_batch_case(const Geometry& geometry, DType dtype, const BatchAttentionCa
                                     attention_criterion(dtype, storage));
     failures += verify_invalid_columns_zero(label, output_bits, geometry, test_case.width,
                                             test_case.valid_columns);
+    if (verify_gate) {
+        const auto gate = make_bf16_values(q_bits.size(), test_case.seed + 107u, -8.0f, 8.0f);
+        const auto gate_bits = to_bf16_bits(gate);
+        GuardedDeviceBuffer dgate(gate_bits.size() * sizeof(std::uint16_t));
+        dgate.copy_from_host(gate_bits.data(), gate_bits.size() * sizeof(std::uint16_t));
+        Tensor tgate(dgate.data(), DType::BF16, {kHeadDim, geometry.q_heads, test_case.width, batch});
+        ops::sigmoid_mul(tgate, tout, nullptr);
+        cuda_synchronize();
+        const auto separate = copy_from_guarded<std::uint16_t>(dout, q_bits.size());
+
+        dout.copy_from_host(output_canary.data(), output_canary.size() * sizeof(std::uint16_t));
+        ops::gqa_attention_gated(tq, tk, tv, tgate, tp, masked ? tvalid : Tensor{}, ttable_rows,
+                                 kAttentionScale, cache.view(), envelope, workspace, tout, nullptr);
+        cuda_synchronize();
+        const auto fused = copy_from_guarded<std::uint16_t>(dout, q_bits.size());
+        if (fused != separate) {
+            std::cerr << label << ": gated attention changed the BF16 composition\n";
+            ++failures;
+        }
+        failures += verify_invalid_columns_zero(label, fused, geometry, test_case.width,
+                                                test_case.valid_columns);
+#ifdef NINFER_VOLTA_BUILD
+        if (dtype == DType::I8 && geometry.q_heads == 6 && batch == 1 &&
+            test_case.width == 5 && masked && volta_long_attention &&
+            (maximum_visible <= 4096 || maximum_visible > 65536)) {
+            GuardedDeviceBuffer selector(sizeof(std::int32_t));
+            Tensor selected(selector.data(), DType::I32, {1});
+            for (const std::int32_t column : {0, 1, 2, 4, -1}) {
+                BatchDeviceCache selected_cache(initial, test_case.mapping);
+                selector.copy_from_host(&column, sizeof(column));
+                dout.copy_from_host(output_canary.data(), output_canary.size() * sizeof(std::uint16_t));
+                ops::gqa_attention_gated(tq, tk, tv, tgate, tp, tvalid, ttable_rows,
+                    kAttentionScale, selected_cache.view(), envelope, workspace, tout, nullptr, &selected);
+                cuda_synchronize();
+                std::vector<std::uint16_t> expected_selected(q_bits.size());
+                if (column >= 0 && column < test_case.valid_columns[0]) {
+                    const auto first = static_cast<std::size_t>(column) * q_column_elements;
+                    std::copy_n(fused.begin() + first, q_column_elements,
+                                expected_selected.begin() + first);
+                }
+                failures += verify_exact("TP4 selected GQA column",
+                    copy_from_guarded<std::uint16_t>(dout, q_bits.size()), expected_selected);
+                failures += selected_cache.verify(label, expected);
+                failures += selector.verify_guards("TP4 selected GQA column");
+            }
+        }
+#endif
+
+        failures += verify_input(label + " gate unchanged", dgate, gate_bits);
+    }
     failures += cache.verify(label, expected);
     failures += verify_input(label + " q unchanged", dq, q_bits);
     failures += verify_input(label + " k unchanged", dk, k_bits);

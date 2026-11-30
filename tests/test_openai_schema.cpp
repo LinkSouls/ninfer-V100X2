@@ -1042,6 +1042,41 @@ int test_output_constraint() {
     return failures;
 }
 
+// The OpenAI face accepts a top-level positive `thinking_budget`, rejects non-positive values,
+// and threads the per-request value (or the server default) into the Engine options.
+int test_thinking_budget() {
+    int failures = 0;
+    const Json body = {{"model", "qwen3.6-27b"},
+                       {"messages", Json::array({Json{{"role", "user"}, {"content", "hi"}}})},
+                       {"thinking_budget", 2048}};
+    const GenerationRequest req = parse_chat_completion_request(body, default_limits());
+    failures += check(req.thinking_budget.has_value() && *req.thinking_budget == 2048,
+                      "OpenAI thinking_budget parsed");
+    failures += check(to_request_options(req, default_server()).execution.thinking_budget == 2048,
+                      "per-request thinking_budget reaches Engine options");
+
+    Json zero = body;
+    zero["thinking_budget"] = 0;
+    failures += check(
+        throws_api([&] { (void)parse_chat_completion_request(zero, default_limits()); }),
+        "non-positive thinking_budget was accepted");
+
+    // Server default applies when the request omits the field; per-request overrides it; both
+    // omitted leaves the Engine option empty (pre-feature behaviour).
+    ServeOptions with_default = default_server();
+    with_default.thinking_budget = 8192;
+    Json no_budget = body;
+    no_budget.erase("thinking_budget");
+    const GenerationRequest omitted = parse_chat_completion_request(no_budget, default_limits());
+    failures += check(to_request_options(omitted, with_default).execution.thinking_budget == 8192,
+                      "server default thinking_budget applies when the request omits it");
+    failures += check(to_request_options(req, with_default).execution.thinking_budget == 2048,
+                      "per-request thinking_budget overrides the server default");
+    failures += check(!to_request_options(omitted, default_server()).execution.thinking_budget,
+                      "thinking_budget is empty when neither request nor server sets it");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -1066,6 +1101,7 @@ int main() {
     failures += test_models_and_error();
     failures += test_finish_reason_wire();
     failures += test_output_constraint();
+    failures += test_thinking_budget();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

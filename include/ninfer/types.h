@@ -104,17 +104,41 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
+    bool adaptive_mtp = false;
 };
 
 struct LoadProgress {
     std::function<void(std::string_view phase, std::uint64_t done, std::uint64_t total)> callback;
 };
 
-// Experimental, approximate RAM-KV retrieval. Zero disables it. The window bounds GPU KV
-// residency; the archive retains the original packed KV bytes, not a second quantization.
+// Experimental, approximate RAM-KV retrieval. The GPU cap is per request and zero disables
+// the feature. The RAM budget covers the original packed KV of all ranks and lanes.
 struct RamKvOptions {
     std::uint32_t gpu_tokens = 0;
     std::uint64_t budget_bytes = 32000000000ULL;
+    double context_per_gpu_token = 1.7;
+
+    // Round up to whole GPU pages after applying the context:resident ratio and prefill floor.
+    [[nodiscard]] std::uint32_t resident_window(std::uint32_t occupied_context,
+                                                std::uint32_t minimum_window) const;
+    [[nodiscard]] static std::uint32_t minimum_window(std::uint32_t chunk,
+                                                      std::uint32_t chunks = 1);
+    [[nodiscard]] static std::uint32_t dense_vision_limit(std::uint32_t chunk,
+                                                          std::uint32_t draft_window) {
+        return minimum_window(chunk) - draft_window;
+    }
+};
+
+// QUASAR v3 ESP calibration. Directions are consecutive unit vectors for zero-based
+// layers 4 through 44. An owning profile is shared by the original Engine and hot reloads.
+struct EspProjection {
+    static constexpr int first_layer = 4;
+    static constexpr int layer_count = 41;
+    static constexpr int hidden_size = 5120;
+    static constexpr std::size_t value_count = layer_count * hidden_size;
+
+    float strength = 0.25F;
+    std::vector<float> directions;
 };
 
 struct EngineOptions {
@@ -123,7 +147,8 @@ struct EngineOptions {
     // Tensor-parallel degree: 1, 2 or 4. Parallel execution requires `devices` to name exactly
     // tp distinct ids of the same compute capability. The 27B package supports TP2 Text/MTP,
     // its optional DFlash2 backend, and Vision; TP4 supports SM70 Qwen3.8 official NVFP4,
-    // QUASAR NVFP4 and native FP8 Text/MTP without Vision. The 35B-A3B package requires TP1.
+    // QUASAR NVFP4 and native FP8 Text/MTP. QUASAR additionally admits TP4 Vision/MTP and
+    // experimental text-only DFlash2. The 35B-A3B package requires TP1.
     int tp = 1;
     // Pipeline degree. PP2 owns complete consecutive layer ranges on two SM70 devices;
     // it requires TP1, one active request, Text, and None/MTP speculation.
@@ -153,6 +178,9 @@ struct EngineOptions {
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 1024;
+    // Decode rounds between bounded prefill steps when both phases are runnable (1..64).
+    // More rounds favor active streams at the cost of the prefilling request's TTFT.
+    std::uint32_t prefill_decode_rounds = 1;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // Optional disk third tier for host historical KV. When `disk_kv_dir` is non-empty AND
     // `disk_kv_capacity_gib` is > 0, branches demoted from the host prefix budget are persisted
@@ -166,9 +194,10 @@ struct EngineOptions {
     bool volta_long_attention          = false;
     // QUASAR SM70 TP1/TP2/TP4 Text/None/MTP: NVFP4 FP32 epilogues and packed MTP W8.
     // On TP1 the optimized proposal head uses the first 65536 artifact shortlist rows.
-    // TP2 DFlash keeps its native W8 drafter arithmetic.
+    // TP2/TP4 DFlash keeps its native W8 drafter arithmetic.
     // Changes arithmetic; independent of the optional complete-history attention profile.
     bool volta_fast_decode             = false;
+    std::shared_ptr<const EspProjection> esp_projection;
     RamKvOptions ram_kv;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
@@ -183,6 +212,9 @@ struct EngineOptions {
     std::uint32_t vision_max_tokens         = kMaximumVisionTokenBudget;
     bool use_cuda_graph                    = true;
     LoadProgress load_progress;
+    // Diagnostic callback on the executor thread after each decode round at max_concurrency.
+    // The callback receives elapsed seconds and committed tokens. It must not reenter the Engine.
+    std::function<void(double, std::uint32_t)> full_batch_decode_observer;
 };
 
 // Admission predicate for the experimental complete-history "Volta long attention" profile,
@@ -321,6 +353,7 @@ struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
+    std::optional<std::uint32_t> thinking_budget;
 };
 
 struct ToolSpec {
@@ -660,7 +693,7 @@ struct MemorySummary {
     std::size_t cuda_graph_node_count             = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::uint32_t ram_kv_gpu_tokens = 0;
-    std::uint64_t ram_kv_archive_bytes = 0; // Maximum packed archive, summed across ranks.
+    std::uint64_t ram_kv_archive_bytes = 0; // Maximum packed archive across ranks and lanes.
     std::uint64_t ram_kv_transfer_bytes = 0; // Actual H2D+D2H payload, summed across ranks.
     // GDN (linear-attention) recurrent + convolution state for THIS device, head-sharded by tp.
     std::size_t gdn_state_bytes = 0;

@@ -114,7 +114,7 @@ std::vector<T> slice_head_major(const std::vector<T>& source, std::int32_t leadi
 HostCache slice_cache_heads(const HostCache& source, int rank) {
     const std::int32_t begin = local_kv_head_begin(rank);
     const std::int32_t count = kLocalGeometry.kv_heads;
-    HostCache result{kLocalGeometry, source.dtype, source.max_context, source.logical_capacity};
+    HostCache result{kLocalGeometry, source.dtype, source.storage, source.max_context, source.logical_capacity};
     if (source.dtype == DType::BF16) {
         result.k_bf16 =
             slice_head_major(source.k_bf16, kHeadDim, source.logical_capacity, begin, count);

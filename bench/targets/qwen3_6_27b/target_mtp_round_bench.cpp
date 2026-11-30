@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -166,8 +167,10 @@ int run(const Options& options) {
     auto request_plan                 = program->plan_request_for_lane(0, prompt, request_base);
     request_memory.activate(request_plan.summary().transient_bytes,
                             request_plan.summary().transient_alignment);
+    std::atomic<bool> prefill_cancelled{false};
     const auto first = program->start_prefill_lane(0, std::move(prompt), std::move(request_plan),
-                                                   request_memory.region());
+                                                   request_memory.region(), nullptr,
+                                                   prefill_cancelled);
     request_memory.deactivate();
     if (!first.complete || first.round.tokens.size() != 1) {
         throw std::runtime_error("benchmark seed prefill did not complete in one scheduling unit");

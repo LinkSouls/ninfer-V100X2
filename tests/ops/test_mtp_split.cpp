@@ -547,7 +547,7 @@ std::vector<T> slice_head_major(const std::vector<T>& source, std::int32_t leadi
 
 gqa::HostCache slice_cache_heads(const gqa::HostCache& source, int rank) {
     const std::int32_t begin = rank * kLocalAttn.kv_heads;
-    gqa::HostCache result{kLocalAttn, source.dtype, source.max_context, source.logical_capacity};
+    gqa::HostCache result{kLocalAttn, source.dtype, source.storage, source.max_context, source.logical_capacity};
     result.k_bf16 = slice_head_major(source.k_bf16, gqa::kHeadDim, source.logical_capacity, begin,
                                      kLocalAttn.kv_heads);
     result.v_bf16 = slice_head_major(source.v_bf16, gqa::kHeadDim, source.logical_capacity, begin,

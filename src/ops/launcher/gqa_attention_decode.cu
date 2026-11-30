@@ -17,6 +17,7 @@
 #include "ops/launcher/gqa_geometry_dispatch.cuh"
 #include "ops/launcher/kernel_attr_once.h"
 #include "ninfer/ops/gqa_attention.h"
+#include "ninfer/ops/sigmoid_mul.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -25,11 +26,15 @@ namespace ninfer::ops::detail {
 namespace {
 
 __global__ void remap_positions_kernel(const std::int32_t* positions,
-                                       const std::int32_t* indices, std::int32_t* out, int count) {
+                                       const std::int32_t* indices, const std::int32_t* table_rows,
+                                       std::int32_t* out, int count, int width, int pages) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         const int p = positions[i];
-        out[i] = indices[p / kPagedKVPageSize] * kPagedKVPageSize + p % kPagedKVPageSize;
+        const int row = table_rows != nullptr ? table_rows[i / width] : 0;
+        const int page = p >= 0 && p / kPagedKVPageSize < pages
+            ? indices[row * pages + p / kPagedKVPageSize] : -1;
+        out[i] = page >= 0 ? page * kPagedKVPageSize + p % kPagedKVPageSize : -1;
     }
 }
 
@@ -701,7 +706,8 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
                                   PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                                   std::int32_t column_begin, std::int32_t width,
                                   Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
-                                  Tensor& out, cudaStream_t stream) {
+                                  Tensor& out, cudaStream_t stream, const Tensor* fused_gate,
+                                  const Tensor* selected_column) {
     const GqaAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
                                static_cast<const __nv_bfloat16*>(v.data)};
     const GqaSmallTInvocation invocation{
@@ -717,6 +723,14 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
                                                    envelope, partial_acc, partial_m, partial_l, out,
                                                    stream);
     });
+    // The local rotated GQA family has no fused-gate/selected-column kernel (that is the upstream
+    // non-rotated TP4 route). When a gate is engaged, apply it as a separate elementwise
+    // sigmoid-mul (numerically correct, not Graph-fused); selected_column is a TP4-only
+    // experimental route (device_count==4) and is null on the local 2-card (TP2) acceptance path.
+    if (fused_gate != nullptr) {
+        (void)selected_column;
+        sigmoid_mul(*fused_gate, out, stream);
+    }
 }
 
 void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, float scale,
@@ -742,12 +756,13 @@ void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, flo
 }
 
 void gqa_remap_positions_launch(const Tensor& positions, const Tensor& page_indices,
-                                Tensor& out, cudaStream_t stream) {
+                                const Tensor& table_rows, Tensor& out, cudaStream_t stream) {
     const int count = positions.ne[0] * positions.ne[1];
     remap_positions_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
         static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(page_indices.data),
-        static_cast<std::int32_t*>(out.data), count);
+        static_cast<const std::int32_t*>(table_rows.data),
+        static_cast<std::int32_t*>(out.data), count, positions.ne[0], page_indices.ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
 

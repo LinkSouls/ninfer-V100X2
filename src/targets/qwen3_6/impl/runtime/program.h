@@ -16,6 +16,7 @@
 #include "targets/qwen3_6/impl/runtime/disk_chunk_image.h"
 #include "targets/qwen3_6/impl/runtime/linear_state_slots.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+#include "targets/qwen3_6/impl/runtime/schedule.h"
 #include "targets/qwen3_6/impl/runtime/text_context.h"
 #include "targets/qwen3_6/impl/runtime/vision_context.h"
 #include "targets/qwen3_6/impl/runtime/vision_prefill.h"
@@ -202,6 +203,7 @@ struct SequenceState {
     Tensor tail_hidden;
     Tensor rewrite_checkpoint_hidden;
     std::uint32_t lane = 0;
+    std::int32_t linear_state_slot = 0;
 
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
@@ -236,10 +238,12 @@ struct RequestControl {
     ops::SamplingConfig sampling_host;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
-    // The executor-owned output session for this lane, bound at admission. Non-null only when the
+// The executor-owned output session for this lane, bound at admission. Non-null only when the
     // request carries an output constraint; the program reads its per-position mask words during
     // the round and never owns it (the session outlives the lane's program state).
     const qwen3_6::OutputSession* output_session = nullptr;
+    std::uint32_t mtp_draft_limit = 0;
+    int mtp_acceptance_streak = 0;
 
     // Exact-hit output selection needs only the lane's saved tail hidden. Restore the
     // recurrent state and rebuild MTP continuation when decode first consumes them.
@@ -294,6 +298,7 @@ struct PeerRuntime {
     std::optional<GdnReplayRecords> replay_records;
     qwen3_6::RoundState io;
     Tensor prefill_hidden;
+    Tensor esp_directions;
     // Rank 1's OWN penalty counters. `ops::SamplingConfig::token_counts` is a raw device pointer,
     // and the MTP round's acceptance runs on both devices (see the replicated-accept note in
     // mtp_impl.h), so rank 1 must never be handed rank 0's. It is not a cache: rank 0 remains the
@@ -312,6 +317,24 @@ struct PeerRuntime {
     std::uint32_t* mtp_mask_words = nullptr;
     std::optional<PinnedHostBuffer> dflash_host;
     qwen3_6::DFlashDecodeIngress* dflash_host_ingress = nullptr;
+};
+
+class CandidateFoldResources {
+public:
+    explicit CandidateFoldResources(const ExecutionContext& execution);
+    ~CandidateFoldResources() noexcept;
+    CandidateFoldResources(const CandidateFoldResources&) = delete;
+    CandidateFoldResources& operator=(const CandidateFoldResources&) = delete;
+
+    [[nodiscard]] std::span<const schedule::CandidateFoldStream> views() const noexcept {
+        return streams_;
+    }
+    void synchronize_noexcept() const noexcept;
+
+private:
+    void release() noexcept;
+    std::array<schedule::CandidateFoldStream, kMaximumExecutionDevices> streams_{};
+    std::array<int, kMaximumExecutionDevices> devices_{};
 };
 
 class ProgramImplCore {
@@ -378,6 +401,7 @@ public:
     const std::uint32_t prefix_cache_tokens;
     const std::uint32_t prefill_chunk;
     const std::uint32_t draft_window;
+    const bool adaptive_mtp;
     const RamKvOptions ram_kv;
     const bool volta_long_attention;
     const SpeculativeBackend speculative_backend_;
@@ -418,6 +442,8 @@ public:
     // `ExecutionCore::rope_frequency` -> `TextContext`); a null `inv_frequency` IS the native path.
     std::array<DeviceBuffer, kMaximumExecutionDevices> rope_frequency_storage;
     std::array<ops::RopeFrequencyOverride, kMaximumExecutionDevices> rope_frequency{};
+    schedule::ResidualProjectionView residual_projection{};
+    [[nodiscard]] schedule::ExecutionCore execution_core();
     const RopeMode rope_mode;
     const std::uint32_t effective_max_context;
     const double yarn_mscale;
@@ -616,7 +642,12 @@ public:
                                  std::size_t n_tokens);
 
     DecodeGraphFamily ordinary_graphs;
+    std::optional<CandidateFoldResources> mtp_candidate_fold;
     DecodeGraphFamily mtp_graphs;
+    // Shorter proposal graphs share the fixed verifier and workspace. Cache the
+    // last short schedule, with full-width rounds using the regular family.
+    DecodeGraphExecutable adaptive_mtp_graph;
+    std::optional<std::pair<std::size_t, std::uint32_t>> adaptive_mtp_graph_key;
     DecodeGraphFamily dflash_graphs;
 
     PinnedHostBuffer round_host;
@@ -752,6 +783,7 @@ private:
     void unbind_sequence_kv(SequenceState& sequence) noexcept;
     void materialize_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                                  std::uint32_t backend_tokens = 0);
+    [[nodiscard]] std::uint32_t ram_window_for(std::uint32_t occupied_context) const;
     void refresh_ram_kv(SequenceState& sequence, std::uint32_t frontier);
     [[nodiscard]] std::size_t prefix_checkpoint_bytes() const;
     void save_prefix_checkpoint(SequenceState& sequence, std::uint32_t frontier, const Tensor& hidden);
