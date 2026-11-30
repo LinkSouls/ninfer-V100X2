@@ -62,12 +62,14 @@ struct MtpDecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> base_frontiers{};
     std::array<std::int32_t, kMaximumConcurrency> remaining_budgets{};
     std::array<std::int32_t, kMaximumConcurrency> current_extents{};
+    std::array<std::int32_t, kMaximumConcurrency> next_draft_limits{};
     std::array<std::int32_t, kMaximumConcurrency> target_valid_columns{};
     std::array<TokenId, kMaximumConcurrency * kMtpDecodeMaximumDrafts> current_drafts{};
     std::array<std::int32_t, kMaximumConcurrency * kMtpDecodeMaximumWidth> target_rope_positions{};
     std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
     std::array<std::int32_t, kMaximumConcurrency> mtp_kv_table_rows{};
     std::array<std::int32_t, kMaximumConcurrency> lanes{};
+    std::array<std::int32_t, kMaximumConcurrency> linear_state_slots{};
     std::array<std::int32_t, kMaximumConcurrency> rope_deltas{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
     // Per-lane output-constraint flag; the (k+1)-position mask words ride the program's
@@ -138,7 +140,6 @@ struct MtpDecodeStateLayout {
     TensorRegion target_argmax;
     TensorRegion target_logits;
     TensorRegion target_hidden;
-    TensorRegion target_continuation_hidden;
     TensorRegion proposal_logits;
     TensorRegion alignment_ids;
     TensorRegion alignment_hidden;
@@ -164,11 +165,12 @@ struct DFlashDecodeStateLayout {
     TensorRegion append_positions;
     TensorRegion append_counts;
     TensorRegion draft_tokens;
+    TensorRegion draft_candidate_ids;
+    TensorRegion draft_candidate_probabilities;
     TensorRegion verify_ids;
     TensorRegion target_argmax;
     TensorRegion target_logits;
     TensorRegion target_hidden;
-    TensorRegion target_continuation_hidden;
 };
 
 struct RoundStateLayout {
@@ -240,12 +242,14 @@ struct MtpDecodeState {
     Tensor base_frontiers;
     Tensor remaining_budgets;
     Tensor current_extents;
+    Tensor next_draft_limits;
     Tensor target_valid_columns;
     Tensor current_drafts;
     Tensor target_rope_positions;
     Tensor text_kv_table_rows;
     Tensor mtp_kv_table_rows;
     Tensor lanes;
+    Tensor linear_state_slots;
     Tensor rope_deltas;
     const ops::SamplingConfig* sampling = nullptr;
     Tensor licensed_tokens;
@@ -258,7 +262,6 @@ struct MtpDecodeState {
     Tensor target_argmax;
     Tensor target_logits;
     Tensor target_hidden;
-    Tensor target_continuation_hidden;
     Tensor proposal_logits;
     Tensor alignment_ids;
     Tensor alignment_hidden;
@@ -293,11 +296,11 @@ struct DFlashDecodeState {
     Tensor append_positions;
     Tensor append_counts;
     Tensor draft_tokens;
+    ops::SparseDraftDistribution draft_distribution;
     Tensor verify_ids;
     Tensor target_argmax;
     Tensor target_logits;
     Tensor target_hidden;
-    Tensor target_continuation_hidden;
 
     DFlashDecodeState() = default;
     DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,

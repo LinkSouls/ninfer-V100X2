@@ -46,10 +46,13 @@ public:
         : instance_(instance), device_(device.device), max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
+          prefill_decode_rounds_(options.prefill_decode_rounds),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
-          admission_capacity_(instance.program->admission_capacity()) {
+          admission_capacity_(instance.program->admission_capacity()),
+          full_batch_decode_observer_(options.full_batch_decode_observer) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
-            options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
+            options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
+            prefill_decode_rounds_ == 0 || prefill_decode_rounds_ > 64) {
             throw std::invalid_argument("concurrent executor bounds are invalid");
         }
         if (admission_capacity_.active_lanes != max_concurrency_ ||
@@ -155,7 +158,8 @@ public:
         std::shared_ptr<Request> request;
         try {
             auto output = instance_.loaded->frontend.make_output_session(prompt, options.stop,
-                                                                         options.output);
+                                                                         options.output,
+                                                                         options.execution.thinking_budget);
             // Backend capability guard (design D7): DFlash draft tokens are produced device-side
             // inside the captured graph, so its verify step cannot take host-computed grammar
             // masks. Reject constrained requests on a DFlash instance at the submission boundary
@@ -271,7 +275,7 @@ private:
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
         }
-        snapshot.prefilling_requests = prefill_lane_ ? 1 : 0;
+        snapshot.prefilling_requests = prefill_lane_.has_value() ? 1U : 0U;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] == nullptr) { continue; }
             ++snapshot.running_requests;
@@ -586,8 +590,27 @@ private:
     void fail_request_scope(const std::shared_ptr<Request>& request, std::uint32_t lane,
                             std::exception_ptr error) {
         instance_.program->abort_lane(lane);
-        if (prefill_lane_ == lane) { release_active_prefill(); }
+        if (prefill_lane_ && *prefill_lane_ == lane) {
+            instance_.request_memory.deactivate();
+            prefill_lane_.reset();
+        }
         complete_error(request, std::move(error));
+    }
+
+    // A decode-ready MTP lane whose state is not MTP-aligned is a genuine engine-scope desync
+    // (the multi-lane + MTP interaction). It is isolated to a contained per-request error --
+    // the lane is freed and the request completed as unavailable -- so the ready lanes, and
+    // the engine, keep serving, instead of one bad row aborting the batch and locking the whole
+    // executor (the regression that 503-stormed production). The lane's resources are released,
+    // not deferred, so a desynced lane cannot livelock.
+    void isolate_not_ready_decode_lane(std::uint32_t lane) {
+        const std::shared_ptr<Request> request = slots_[lane];
+        if (request == nullptr) { return; }
+        const std::exception_ptr error = std::make_exception_ptr(RequestError(
+            RequestErrorKind::Unavailable,
+            "MTP lane is not decode-ready; request isolated to preserve engine availability"));
+        fail_request_scope(request, lane, error);
+        if (slots_[lane] != nullptr) { remove_completed_slot(lane); }
     }
 
     void invalidate_lane_plans(std::uint32_t lane) noexcept { ++lane_plan_versions_[lane]; }
@@ -595,15 +618,6 @@ private:
     void remove_completed_slot(std::uint32_t lane) {
         slots_[lane].reset();
         invalidate_lane_plans(lane);
-    }
-
-    // Single-lane prefill (p16): at most one lane is in prefill state at a time.
-    // `prefill_transients_owned_` tracks whether that lane owns the shared RequestMemory region
-    // (vision); it is a single prefix, so it must be deactivated when the lane drains.
-    void release_active_prefill() noexcept {
-        if (prefill_transients_owned_) { instance_.request_memory.deactivate(); }
-        prefill_lane_.reset();
-        prefill_transients_owned_ = false;
     }
 
     void consume_service_work(const std::shared_ptr<Request>& request, std::uint64_t work) {
@@ -632,7 +646,10 @@ private:
             const auto& request = slots_[lane];
             if (request == nullptr || !cancelled_at_boundary[lane]) { continue; }
             instance_.program->abort_lane(lane);
-            if (prefill_lane_ == lane) { release_active_prefill(); }
+            if (prefill_lane_ && *prefill_lane_ == lane) {
+                instance_.request_memory.deactivate();
+                prefill_lane_.reset();
+            }
             complete_cancelled(request);
             remove_completed_slot(lane);
             changed = true;
@@ -688,7 +705,8 @@ private:
                 throw std::logic_error("decode-ready request has no generation budget");
             }
             membership.lanes[membership.size]   = lane;
-            membership.budgets[membership.size] = request->budget->round_budget();
+            membership.budgets[membership.size] =
+                request->output.round_budget(request->budget->round_budget());
             ++membership.size;
         }
         return membership;
@@ -721,7 +739,10 @@ private:
         if (cancel_at_boundary) {
             if (!request->lane) { throw std::logic_error("cancelled prefill has no request lane"); }
             const std::uint32_t lane = *request->lane;
-            release_active_prefill();
+            if (prefill_lane_ && lane == *prefill_lane_) {
+                instance_.request_memory.deactivate();
+                prefill_lane_.reset();
+            }
             instance_.program->abort_lane(lane);
             complete_cancelled(request);
             remove_completed_slot(lane);
@@ -729,7 +750,10 @@ private:
         }
         if (!step.complete) { return; }
         if (!request->lane) { throw std::logic_error("completed prefill has no request lane"); }
-        release_active_prefill();
+        if (prefill_lane_ && *request->lane == *prefill_lane_) {
+            instance_.request_memory.deactivate();
+            prefill_lane_.reset();
+        }
         request->begin = step.summary;
         if (step.round.tokens.size() != 1) {
             throw std::logic_error("prefill did not license exactly one token");
@@ -741,9 +765,10 @@ private:
         }
     }
 
-    void run_prefill_step(std::uint32_t lane) {
-        if (prefill_lane_ != lane) { throw std::logic_error("no request owns staged prefill"); }
-        const auto request = slots_[lane];
+    void run_prefill_step() {
+        if (!prefill_lane_) { throw std::logic_error("no request owns staged prefill"); }
+        const std::uint32_t lane = *prefill_lane_;
+        const auto request       = slots_[lane];
         if (request == nullptr || request->decode_ready) {
             throw std::logic_error("staged prefill lane has invalid request state");
         }
@@ -889,15 +914,15 @@ private:
         }
         clear_protection_if_head(request);
 
-        // A disk-restore plan may fall back to a full (multi-step) prefill at execution time (the
-        // 3.4 fallback on a demoted-chunk read failure), so it must reserve prefill resources even
-        // when it projects no suffix; otherwise an incomplete fallback prefill would lose its
-        // execution owner. The service-work projection already treats such a plan as a full prefill.
+        // A disk-KV plan that may demote resident pages back to the disk tier must keep its
+        // full-prefill resource reservation even when a shared prefix was restored, so the
+        // service-work projection treats such a plan as a full prefill.
         const bool needs_prefill =
             summary.reusable_prompt_tokens < summary.prompt_tokens ||
             summary.may_degrade_to_full_prefill;
         bool target_started      = false;
         try {
+            request->output.validate_output_capacity(summary.effective_output_tokens);
             request->budget.emplace(summary.effective_output_tokens,
                                     summary.effective_limit_reason);
             request->generated.reserve(summary.effective_output_tokens);
@@ -911,22 +936,17 @@ private:
 
             TransientRegion transient;
             if (needs_prefill) {
-                const bool owns_transient = summary.transient_bytes != 0;
-                if (owns_transient) {
-                    instance_.request_memory.activate(summary.transient_bytes,
-                                                      summary.transient_alignment);
-                }
-                prefill_lane_             = lane;
-                prefill_transients_owned_ = owns_transient;
-                transient = owns_transient ? instance_.request_memory.region()
-                                           : TransientRegion{};
+                instance_.request_memory.activate(summary.transient_bytes,
+                                                  summary.transient_alignment);
+                prefill_lane_ = lane;
+                transient     = instance_.request_memory.region();
             }
             publish_runtime_stats();
-            target_started = true;
+            target_started                = true;
             const PrefillStepResult first = instance_.program->start_prefill_lane(
                 lane, std::move(request->prompt), std::move(selected_plan), transient,
                 &request->output, request->cancelled);
-            if (!first.complete && prefill_lane_ != lane) {
+            if (!first.complete && (!prefill_lane_ || *prefill_lane_ != lane)) {
                 throw std::logic_error("partial prefill did not retain its execution owner");
             }
             const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
@@ -935,7 +955,10 @@ private:
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             if (target_started) { instance_.program->abort_lane(lane); }
-            if (prefill_lane_ == lane) { release_active_prefill(); }
+            if (prefill_lane_ && *prefill_lane_ == lane) {
+                instance_.request_memory.deactivate();
+                prefill_lane_.reset();
+            }
             slots_[lane].reset();
             invalidate_lane_plans(lane);
             complete_error(request, error);
@@ -1015,16 +1038,6 @@ private:
                 continue;
             }
             if (head_lane) {
-                // Transient-region gate: a lane that stages prefill activations in the shared
-                // RequestMemory region (vision) may not run concurrently with another such lane,
-                // because that region is a single prefix. Text lanes stage no transient region
-                // (transient_bytes == 0) and freely share the single prefill lane, so this gate
-                // only defers a second transient-owning lane until the first drains.
-                if (head->lane_plans[head_lane->lane]->summary().transient_bytes != 0 &&
-                    prefill_transients_owned_) {
-                    return control_progress ? AdmissionProgress::ControlProgress
-                                            : AdmissionProgress::None;
-                }
                 return admit_planned_request(head, *head_lane, BackfillClass::None, 0);
             }
 
@@ -1115,12 +1128,30 @@ private:
 
     void run_decode_round(const RoundMembership& membership) {
         const auto round_started = Clock::now();
-        if (membership.empty()) {
+        // Admit only genuinely ready lanes to the batch. Non-MTP backends admit every
+        // decode-ready lane unchanged; MTP backends isolate a desynced lane (contained
+        // per-request Unavailable) so it cannot abort the round and lock the engine.
+        const bool isolate_not_ready =
+            instance_.program->speculative_backend() == SpeculativeBackend::Mtp;
+        std::array<std::uint32_t, kMaximumConcurrency> ready_lanes{};
+        std::array<RoundBudget, kMaximumConcurrency> ready_budgets{};
+        std::size_t ready = 0;
+        for (std::size_t row = 0; row < membership.size; ++row) {
+            const std::uint32_t lane = membership.lanes[row];
+            if (isolate_not_ready && !instance_.program->mtp_lane_decode_ready(lane)) {
+                isolate_not_ready_decode_lane(lane);
+                continue;
+            }
+            ready_lanes[ready]   = lane;
+            ready_budgets[ready] = membership.budgets[row];
+            ++ready;
+        }
+        if (ready == 0) {
             publish_runtime_stats();
             return;
         }
-        const std::span<const std::uint32_t> lanes = membership.lane_span();
-        const std::span<const RoundBudget> budgets = membership.budget_span();
+        const std::span<const std::uint32_t> lanes(ready_lanes.data(), ready);
+        const std::span<const RoundBudget> budgets(ready_budgets.data(), ready);
         std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> previous_speculative{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const auto& stats = instance_.program->speculative_stats_lane(lanes[row]);
@@ -1248,11 +1279,16 @@ private:
         }
         ++cumulative_stats_.decode_rounds;
         cumulative_stats_.decode_row_rounds += lanes.size();
+        const double elapsed = std::chrono::duration<double>(Clock::now() - round_started).count();
+        cumulative_stats_.decode_wall_seconds += elapsed;
+        std::uint32_t committed = 0;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (!cancelled[row]) { cumulative_stats_.committed_decode_tokens += accepted[row]; }
+            if (!cancelled[row]) { committed += accepted[row]; }
         }
-        cumulative_stats_.decode_wall_seconds +=
-            std::chrono::duration<double>(Clock::now() - round_started).count();
+        cumulative_stats_.committed_decode_tokens += committed;
+        if (full_batch_decode_observer_ && lanes.size() == max_concurrency_) {
+            full_batch_decode_observer_(elapsed, committed);
+        }
         publish_runtime_stats();
     }
 
@@ -1265,7 +1301,8 @@ private:
             pending_.clear();
         }
         if (prefill_lane_) {
-            release_active_prefill();
+            instance_.request_memory.deactivate();
+            prefill_lane_.reset();
         }
         protection_.reset();
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -1281,6 +1318,7 @@ private:
 
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
+        std::uint32_t decode_rounds_since_prefill = 0;
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex_);
@@ -1306,24 +1344,26 @@ private:
                 const bool have_pending          = expire_pending_requests();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
+                const RoundMembership membership = build_round_membership();
 
-                // Single-lane prefill has priority (p16): advance the in-prefill lane's full-chunk
-                // step. The other decode-ready requests wait this round (no decode compensation
-                // interleave); they join the decode pool once this lane drains.
                 if (prefill_lane_) {
-                    run_prefill_step(*prefill_lane_);
-                    previous_unit_was_decode = false;
+                    if (!membership.empty() &&
+                        decode_rounds_since_prefill < prefill_decode_rounds_) {
+                        run_decode_round(membership);
+                        ++decode_rounds_since_prefill;
+                        previous_unit_was_decode = true;
+                    } else {
+                        run_prefill_step();
+                        decode_rounds_since_prefill = 0;
+                        previous_unit_was_decode = false;
+                    }
                     continue;
                 }
 
-                RoundMembership membership = build_round_membership();
-                // Admit a pending request when the decode pool is empty (the first request, or after
-                // every lane has drained) or right after a decode round (to fill a free lane so
-                // concurrent requests progress). A request in prefill occupies its lane but is not
-                // decode-ready, so this never admits a second concurrent prefill.
                 if (have_pending && (membership.empty() || previous_unit_was_decode)) {
                     const AdmissionProgress progress = try_admit_one();
                     if (progress == AdmissionProgress::RanGpuUnit) {
+                        decode_rounds_since_prefill = 0;
                         previous_unit_was_decode = false;
                         continue;
                     }
@@ -1337,8 +1377,6 @@ private:
                     previous_unit_was_decode = true;
                     continue;
                 }
-                // Nothing to do: the cv wait at the top of the loop handles idling.
-                previous_unit_was_decode = false;
             } catch (...) {
                 // Engine scope only. Everything whose blast radius is a single request is caught
                 // and completed at its own site (fail_request_scope for output/publication,
@@ -1359,8 +1397,10 @@ private:
     const int device_;
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
+    const std::uint32_t prefill_decode_rounds_;
     const std::chrono::milliseconds pending_timeout_;
     const AdmissionResources admission_capacity_;
+    const std::function<void(double, std::uint32_t)> full_batch_decode_observer_;
 
     mutable std::mutex execution_mutex_;
     mutable std::mutex queue_mutex_;
@@ -1370,13 +1410,7 @@ private:
     std::size_t outstanding_       = 0;
     std::uint64_t next_request_id_ = 1;
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};
-    // Single-lane prefill (p16): at most one lane is in prefill state at a time. The lane is in
-    // prefill state (partial KV written, awaiting more steps) until its chunk completes, after
-    // which it joins the decode pool. `prefill_transients_owned_` marks whether that lane owns the
-    // shared RequestMemory region (vision); it is a single prefix, so it is deactivated when the
-    // lane drains.
     std::optional<std::uint32_t> prefill_lane_;
-    bool prefill_transients_owned_ = false;
     std::array<std::uint64_t, kMaximumConcurrency> lane_plan_versions_{};
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;

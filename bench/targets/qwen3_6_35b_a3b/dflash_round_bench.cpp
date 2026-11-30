@@ -8,6 +8,7 @@
 #include "runtime/engine/request_memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -251,8 +252,10 @@ int run(const Options& options) {
         auto request_plan = program->plan_request_for_lane(lane, prompt, request_base);
         request_memory.activate(request_plan.summary().transient_bytes,
                                 request_plan.summary().transient_alignment);
+        std::atomic<bool> prefill_cancelled{false};
         auto prefill = program->start_prefill_lane(lane, std::move(prompt), std::move(request_plan),
-                                                   request_memory.region());
+                                                   request_memory.region(), nullptr,
+                                                   prefill_cancelled);
         while (!prefill.complete) { prefill = program->advance_prefill_lane(lane); }
         request_memory.deactivate();
         if (prefill.round.tokens.size() != 1) {

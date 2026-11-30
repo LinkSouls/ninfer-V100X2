@@ -727,6 +727,27 @@ int test_text_format() {
     return failures;
 }
 
+// The Responses face accepts a top-level positive `thinking_budget` (it is a known field, not
+// rejected by the unknown-field check) and rejects non-positive values.
+int test_thinking_budget() {
+    int failures = 0;
+    const Json body = {{"model", "qwen3.6-27b"}, {"input", "hello"}, {"thinking_budget", 1024}};
+    const ResponsesRequest request = parse_responses_request(body, limits());
+    failures += check(request.generation.thinking_budget.has_value() &&
+                          *request.generation.thinking_budget == 1024,
+                      "Responses thinking_budget parsed (not rejected as unknown)");
+    failures += check(
+        to_request_options(request.generation, ServeOptions{}).execution.thinking_budget == 1024,
+        "Responses thinking_budget reaches Engine options");
+
+    Json zero = body;
+    zero["thinking_budget"] = 0;
+    failures += check(
+        throws_api([&] { (void)parse_responses_request(zero, limits()); }),
+        "non-positive Responses thinking_budget was accepted");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -744,6 +765,7 @@ int main() {
     failures += test_sse_sequence();
     failures += test_sse_function_call();
     failures += test_input_tokens_schema();
+    failures += test_thinking_budget();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -247,7 +247,7 @@ void run_mtp(DeviceBuffer& logits, DeviceBuffer& counts, int k, Mode mode, bool 
                                                : stochastic_payload_bytes(k + 1, counts_active);
     const Result result = bench_loop(
         [&](cudaStream_t stream) {
-            ops::speculative_accept_greedy_drafts(ttargets, tlogits, tdrafts, textent, tlength,
+            ops::speculative_accept_drafts(ttargets, tlogits, tdrafts, textent, tlength,
                                                   ttoken, tsampled, tnum, taccepted, kTokenDomain,
                                                   config_ptr, workspace, stream);
         },

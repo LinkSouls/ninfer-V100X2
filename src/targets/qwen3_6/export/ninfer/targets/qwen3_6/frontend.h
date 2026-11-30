@@ -103,6 +103,8 @@ public:
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
     [[nodiscard]] PublishedOutput commit_preview() noexcept;
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;
+    [[nodiscard]] runtime::RoundBudget round_budget(runtime::RoundBudget budget) const;
+    void validate_output_capacity(std::uint32_t tokens) const;
 
     // Output-constraint (grammar) surface. All calls are no-ops when the session was created
     // without a constraint. The grammar transaction mirrors the preview/commit boundary:
@@ -143,7 +145,8 @@ public:
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt,
                                                     const StopPolicy& caller_stop,
-                                                    const OutputOptions& output = {}) const;
+                                                    const OutputOptions& output = {},
+                                                    std::optional<std::uint32_t> thinking_budget = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
 
 private:
