@@ -1,15 +1,21 @@
 // Contract one 32-key tile into the current split's softmax and numerator.
 // Used by the streaming loop and the single-tile verifier specialization.
+//
+// This fragment is #included inside gqa_attention_verify5_qpn_volta_partial_i8_kernel, so it
+// inherits the kernel's template parameters (G, the profile flags, KvCodec). Code/scale access
+// stays on the KvCodec policy (KvI8G64 for the admitted TP4 cells); the K and V pools share the
+// paged layout, so the FixedPage bases are computed once and applied to both planes.
         constexpr bool FixedPage = LongSingleTp4 || NarrowSingleTp4;
         [[maybe_unused]] std::int64_t code_base = 0, scale_base = 0;
         if constexpr (FixedPage) {
             static_assert(kPagedKVPageSize % Bc == 0);
             const int page = pages[(tile >> kPagedKVPageShift) - first_page];
             const int offset = tile & kPagedKVPageMask;
-            code_base = gqa_kv_quant_code_index<G>(page, head, 0, offset);
-            scale_base = gqa_kv_quant_scale_index<G>(page, head, 0, offset);
+            code_base = KvCodec::template k_code_index<G>(page, head, 0, offset);
+            scale_base = KvCodec::template k_scale_index<G>(page, head, 0, offset);
         }
-        const auto code_and_scale = [&](int local, int dim, std::int64_t& code, std::int64_t& group) {
+        const auto code_and_scale = [&]<bool IsV>(int local, int dim, std::int64_t& code,
+                                                  std::int64_t& group) {
             if constexpr (FixedPage) {
                 code = code_base + local * D + dim;
                 group = scale_base + local * kGqaKvQuantGroups + dim / kGqaKvQuantGroup;
@@ -17,23 +23,29 @@
                 const int key = tile + local;
                 const int page = pages[(key >> kPagedKVPageShift) - first_page];
                 const int offset = key & kPagedKVPageMask;
-                code = gqa_kv_quant_code_index<G>(page, head, dim, offset);
-                group = gqa_kv_quant_scale_index<G>(page, head, dim / kGqaKvQuantGroup, offset);
+                if constexpr (IsV) {
+                    code = KvCodec::template v_code_index<G>(page, head, dim, offset);
+                    group = KvCodec::template v_scale_index<G>(page, head, dim, offset);
+                } else {
+                    code = KvCodec::template k_code_index<G>(page, head, dim, offset);
+                    group = KvCodec::template k_scale_index<G>(page, head, dim, offset);
+                }
             }
         };
-        const auto load_panel = [&](int chunk, const std::int8_t* codes, const half* scales,
-                                    half* panel) {
+        const auto load_panel = [&](int chunk, const typename KvCodec::Code* codes,
+                            const typename KvCodec::VScale* scales, half* panel) {
             const int local = chunk / (D / 16);
             const int key = tile + local;
             const int dim = chunk % (D / 16) * 16;
             auto* destination = panel + local * Stride + dim;
             if (key < end) {
                 std::int64_t code, group;
-                code_and_scale(local, dim, code, group);
-                const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(codes + code));
-                const half scale = scales[group];
-                store_vec(destination, gqa_kv_dequant_i8x8_f16(make_int2(raw.x, raw.y), scale));
-                store_vec(destination + 8, gqa_kv_dequant_i8x8_f16(make_int2(raw.z, raw.w), scale));
+                code_and_scale.template operator()<true>(local, dim, code, group);
+                const auto vscale = scales[group];
+                int4 vlo, vhi;
+                KvCodec::v_dequant16_from(codes + code, vscale, vlo, vhi);
+                store_vec(destination, vlo);
+                store_vec(destination + 8, vhi);
             } else {
                 store_vec(destination, make_int4(0, 0, 0, 0));
                 store_vec(destination + 8, make_int4(0, 0, 0, 0));
@@ -46,19 +58,21 @@
                 const int key = tile + local;
                 const int dim = chunk % (D / 16) * 16;
                 if (CompleteTile || key < end) {
-                    std::int64_t code, group;
-                    code_and_scale(local, dim, code, group);
-                    const half kscale = key_scales[group];
-                    const uint4 kr = __ldcs(reinterpret_cast<const uint4*>(keys + code));
-                    store_key(local, dim, gqa_kv_dequant_i8x8_f16(make_int2(kr.x, kr.y), kscale));
-                    store_key(local, dim + 8, gqa_kv_dequant_i8x8_f16(make_int2(kr.z, kr.w), kscale));
+                    std::int64_t kcode, kgroup;
+                    code_and_scale.template operator()<false>(local, dim, kcode, kgroup);
+                    const auto kscale = key_scales[kgroup];
+                    int4 klo, khi;
+                    KvCodec::k_dequant16_from(keys + kcode, kscale, klo, khi);
+                    store_key(local, dim, klo);
+                    store_key(local, dim + 8, khi);
                     if constexpr (!OverlapValueLoads) {
-                        const half vscale = value_scales[group];
-                        const uint4 vr = __ldcs(reinterpret_cast<const uint4*>(values + code));
-                        store_vec(vs + local * Stride + dim,
-                                  gqa_kv_dequant_i8x8_f16(make_int2(vr.x, vr.y), vscale));
-                        store_vec(vs + local * Stride + dim + 8,
-                                  gqa_kv_dequant_i8x8_f16(make_int2(vr.z, vr.w), vscale));
+                        std::int64_t vcode, vgroup;
+                        code_and_scale.template operator()<true>(local, dim, vcode, vgroup);
+                        const auto vscale = value_scales[vgroup];
+                        int4 vlo, vhi;
+                        KvCodec::v_dequant16_from(values + vcode, vscale, vlo, vhi);
+                        store_vec(vs + local * Stride + dim, vlo);
+                        store_vec(vs + local * Stride + dim + 8, vhi);
                     }
                 } else {
 #pragma unroll
@@ -86,10 +100,11 @@
                 const int next_key = tile + Bc + tid / 2;
                 if (!only_tile && next_key < end) {
                     const int page = pages[(next_key >> kPagedKVPageShift) - first_page];
-                    const auto code = gqa_kv_quant_code_index<G>(
-                        page, head, (tid & 1) * 128, next_key & kPagedKVPageMask);
-                    asm volatile("prefetch.global.L2 [%0];" : : "l"(keys + code));
-                    asm volatile("prefetch.global.L2 [%0];" : : "l"(values + code));
+                    const int offset = next_key & kPagedKVPageMask;
+                    const auto kcode = KvCodec::template k_code_index<G>(page, head, (tid & 1) * 128, offset);
+                    const auto vcode = KvCodec::template v_code_index<G>(page, head, (tid & 1) * 128, offset);
+                    asm volatile("prefetch.global.L2 [%0];" : : "l"(keys + kcode));
+                    asm volatile("prefetch.global.L2 [%0];" : : "l"(values + vcode));
                 }
             }
         }
@@ -111,10 +126,12 @@
             }
             const int row_lo = warp * 8 + ((lane & 16) ? 4 : 0) + (lane & 1);
             const int row_hi = row_lo + 2;
-            const int pos_lo = row_lo < Rows && query_column(row_lo) >= 0 && query_column(row_lo) < valid_tokens
-                ? positions[query_column(row_lo)] : -1;
-            const int pos_hi = row_hi < Rows && query_column(row_hi) >= 0 && query_column(row_hi) < valid_tokens
-                ? positions[query_column(row_hi)] : -1;
+            const int qcol_lo = query_column(row_lo);
+            const int qcol_hi = query_column(row_hi);
+            const int pos_lo = row_lo < Rows && qcol_lo >= 0 && qcol_lo < valid_tokens
+                ? positions[qcol_lo] : -1;
+            const int pos_hi = row_hi < Rows && qcol_hi >= 0 && qcol_hi < valid_tokens
+                ? positions[qcol_hi] : -1;
             float bm_lo = -CUDART_INF_F, bm_hi = -CUDART_INF_F;
 #pragma unroll
             for (int block = 0; block < Bc / 32; ++block) {

@@ -552,6 +552,34 @@ int run_batch_cases() {
                                {6, {61, 127, 511}, {6, 3, 0}, {2, 0, 1}, MappingPattern::Fragmented,
                                 513u},
                                KvCacheStorage::Fp8KeyNvfp4Value);
+    // port-tp4-gqa-kernel: the TP4 (6|1) verify5 specialization set, exercised on the INT8-G64 KV
+    // codec the port targets. Each case validates the Op output against the FP64 ideal-attention
+    // oracle for the route the planner selects (route-agnostic), across the page-rounded capacity
+    // boundaries that select each upstream specialization:
+    //   * narrow single-tile  : capacity <= 4096 (splits <= 128, column_begin == 0)
+    //   * short-single-tile   : capacity <= 16390
+    //   * long-single-tp4     : capacity > 65536
+    //   * FP32-partial        : MultiBatch (batch >= 4), capacity <= 16390
+    //   * W6 short-single-tile: width 6, capacity <= 4096
+    // verify_gate checks the fused-gate path against the separate sigmoid_mul bridge; the
+    // selected-column route (TP4 masked W5 long INT8) is auto-exercised by the driver for the
+    // <= 4096 and > 65536 windows (cases 601 and 603).
+    failures += run_batch_case(kGeometries[2], DType::I8,
+                               {5, {2047}, {4}, {0}, MappingPattern::Identity, 601u},
+                               KvCacheStorage::BFloat16, true, true);  // narrow single-tile
+    failures += run_batch_case(kGeometries[2], DType::I8,
+                               {5, {8191}, {4}, {0}, MappingPattern::Identity, 602u},
+                               KvCacheStorage::BFloat16, true, true);  // short-single-tile (mid)
+    failures += run_batch_case(kGeometries[2], DType::I8,
+                               {5, {70000}, {4}, {0}, MappingPattern::Identity, 603u},
+                               KvCacheStorage::BFloat16, true, true);  // long-single-tp4
+    failures += run_batch_case(kGeometries[2], DType::I8,
+                               {5, {8191, 8191, 8191, 8191}, {5, 5, 5, 5}, {0, 1, 2, 3},
+                                MappingPattern::Identity, 604u},
+                               KvCacheStorage::BFloat16, true, false);  // FP32-partial MultiBatch
+    failures += run_batch_case(kGeometries[2], DType::I8,
+                               {6, {4090}, {5}, {0}, MappingPattern::Identity, 605u},
+                               KvCacheStorage::BFloat16, true, true);  // W6 short-single-tile
     return failures;
 }
 
@@ -884,6 +912,84 @@ int run_outlier_regression_cases() {
     return failures;
 }
 
+// port-tp4-gqa-kernel task 4.2: the selected-column route is admitted ONLY for the TP4 masked W5
+// long INT8 geometry. Every other geometry (fused_gate stays null off that cell) must be rejected
+// with a parameter error before any GPU work. Build a minimal non-TP4 (24|4) INT8 batch and assert
+// gqa_attention_gated throws std::invalid_argument.
+int run_selected_column_rejection() {
+    const Geometry& geometry = kGeometries[0];  // 24|4: q_heads != 6, so fused_gate stays null
+    const DType dtype        = DType::I8;
+    const std::int32_t width = 5, batch = 1;
+    const std::int32_t context = 2047, valid = 4;  // masked (valid != width)
+    const std::int32_t max_visible = context + valid;
+
+    const std::size_t q_elems  = static_cast<std::size_t>(kHeadDim) * geometry.q_heads * width * batch;
+    const std::size_t kv_elems = static_cast<std::size_t>(kHeadDim) * geometry.kv_heads * width * batch;
+    const auto qv = make_bf16_values(q_elems, 701u, -0.25f, 0.25f);
+    const auto kv = make_bf16_values(kv_elems, 702u, -0.25f, 0.25f);
+    const auto gate = make_bf16_values(q_elems, 703u, -8.0f, 8.0f);
+    std::vector<std::int32_t> positions(width, 0);
+    for (std::int32_t t = 0; t < valid; ++t) { positions[t] = context + t; }
+    positions[valid] = context + valid - 1;
+    const std::vector<std::int32_t> valid_columns = {valid};
+    const std::vector<std::int32_t> table_rows = {0};
+
+    std::vector<HostCache> rows = {make_cache(geometry, dtype, max_visible + 3, 704u)};
+    BatchDeviceCache cache(rows, MappingPattern::Identity);
+
+    const auto q_bits    = to_bf16_bits(qv);
+    const auto k_bits    = to_bf16_bits(kv);
+    const auto v_bits    = to_bf16_bits(kv);
+    const auto gate_bits = to_bf16_bits(gate);
+    GuardedDeviceBuffer dq(q_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dk(k_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dv(v_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dp(positions.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer dvalid(valid_columns.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer dtable_rows(table_rows.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer dgate(gate_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dout(q_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer selector(sizeof(std::int32_t));
+    const std::int32_t column = 0;
+    dq.copy_from_host(q_bits.data(), q_bits.size() * sizeof(std::uint16_t));
+    dk.copy_from_host(k_bits.data(), k_bits.size() * sizeof(std::uint16_t));
+    dv.copy_from_host(v_bits.data(), v_bits.size() * sizeof(std::uint16_t));
+    dp.copy_from_host(positions.data(), positions.size() * sizeof(std::int32_t));
+    dvalid.copy_from_host(valid_columns.data(), valid_columns.size() * sizeof(std::int32_t));
+    dtable_rows.copy_from_host(table_rows.data(), table_rows.size() * sizeof(std::int32_t));
+    dgate.copy_from_host(gate_bits.data(), gate_bits.size() * sizeof(std::uint16_t));
+    selector.copy_from_host(&column, sizeof(column));
+
+    Tensor tq(dq.data(), DType::BF16, {kHeadDim, geometry.q_heads, width, batch});
+    Tensor tk(dk.data(), DType::BF16, {kHeadDim, geometry.kv_heads, width, batch});
+    Tensor tv(dv.data(), DType::BF16, {kHeadDim, geometry.kv_heads, width, batch});
+    Tensor tp(dp.data(), DType::I32, {width, batch});
+    Tensor tvalid(dvalid.data(), DType::I32, {batch});
+    Tensor ttable_rows(dtable_rows.data(), DType::I32, {batch});
+    Tensor tgate(dgate.data(), DType::BF16, {kHeadDim, geometry.q_heads, width, batch});
+    Tensor tout(dout.data(), DType::BF16, {kHeadDim, geometry.q_heads, width, batch});
+    Tensor selected(selector.data(), DType::I32, {1});
+    const ops::GqaExecutionEnvelope envelope{static_cast<std::uint32_t>(max_visible),
+                                             static_cast<std::uint32_t>(max_visible), true};
+    const std::size_t workspace_bytes = ops::gqa_attention_workspace_capacity_bytes(
+        geometry.q_heads, dtype, envelope, batch, width, width);
+    GuardedDeviceBuffer workspace_buffer(std::max<std::size_t>(workspace_bytes, 256));
+    WorkspaceArena workspace(DeviceSpan{workspace_buffer.data(), workspace_buffer.bytes()});
+
+    bool threw = false;
+    try {
+        ops::gqa_attention_gated(tq, tk, tv, tgate, tp, tvalid, ttable_rows, kAttentionScale,
+                                 cache.view(), envelope, workspace, tout, nullptr, &selected);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        std::cerr << "selected-column GQA on a non-TP4 (24|4) geometry was not rejected\n";
+        return 1;
+    }
+    return 0;
+}
+
 int main() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
@@ -895,6 +1001,7 @@ int main() {
     for (const Geometry& geometry : kGeometries) { failures += run_geometry(geometry); }
     failures += run_quantized_split_policy_cases();
     failures += run_batch_cases();
+    failures += run_selected_column_rejection();
     failures += run_outlier_regression_cases();
     std::cout << (failures == 0 ? "PASS" : "FAIL")
               << " gqa_attention public-contract correctness\n";

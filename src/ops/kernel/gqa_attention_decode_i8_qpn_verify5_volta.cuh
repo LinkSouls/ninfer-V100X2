@@ -14,26 +14,69 @@ namespace ninfer::ops {
 // representation is resident. Eight dimension warps accumulate PV in FP32.
 // This 32-key softmax/partition profile is not bit-equivalent to the 16-key TC
 // verifier; both are checked against the same decoded-input attention oracle.
-template <typename G, bool MultiBatch, bool Masked, typename CacheInput,
-          typename KvCodec = KvI8G64>
-__global__ __launch_bounds__(256, 2) void gqa_attention_verify5_qpn_volta_partial_i8_kernel(
+//
+// The TP4 specialization set (Fp32Partial / OverlapValueLoads / LongSingleTp4 /
+// Selected / ShortSingleTile / Width / NarrowSingleTp4) is ported from the upstream
+// v0.3.0 verifier onto this codec-generic kernel: code/scale access stays on the
+// KvCodec policy (KvI8G64 for the admitted TP4 cells) and the D256 Hadamard
+// rotation of Q and of the K/V write path is retained, so the TP4 specializations
+// run in the same rotated coordinates as the rest of the local INT8/FP8/NVFP4/K8V4
+// family. Q is always staged through shared memory (rotated) -- the upstream
+// register-direct Q load of the Fp32Partial/LongSingleTp4 paths is not portable to
+// the warp-collective D256 rotation, and staging costs nothing at this occupancy.
+template <typename G, bool MultiBatch, bool Masked, typename CacheInput, bool Fp32Partial = false,
+          bool OverlapValueLoads = Fp32Partial, bool LongSingleTp4 = false,
+          bool Selected = false, bool ShortSingleTile = false, int Width = 5,
+          bool NarrowSingleTp4 = false, typename KvCodec = KvI8G64>
+__global__ __launch_bounds__(256, NarrowSingleTp4 ? 1 : 2)
+void gqa_attention_verify5_qpn_volta_partial_i8_kernel(
     const __nv_bfloat16* q, CacheInput input, const std::int32_t* positions,
     typename KvCodec::Code* keys, typename KvCodec::Code* values,
     typename KvCodec::KScale* key_scales, typename KvCodec::VScale* value_scales,
     const std::int32_t* block_tables, const std::int32_t* valid_columns,
     const std::int32_t* table_rows, std::int32_t table_stride,
     std::int32_t full_width, std::int32_t column_begin, std::int32_t logical_capacity,
-    float scale, __nv_bfloat16* partial, float* partial_m, float* partial_l) {
+    float scale, GqaPartial<Fp32Partial>* partial, float* partial_m, float* partial_l,
+    const std::int32_t* selected_column = nullptr) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
     static_assert(G::QHeads == 12 || G::QHeads == 6);
-    constexpr int T = 5, D = kGqaHeadDim, Bc = 32, Stride = D + 8, PStride = Bc + 8;
-    constexpr int Rows = T * G::GroupSize, RowTiles = (Rows + 7) / 8;
+    static_assert(!LongSingleTp4 || (G::QHeads == 6 && !MultiBatch && !Fp32Partial &&
+                                     !OverlapValueLoads));
+    constexpr int T = Width, D = kGqaHeadDim, Bc = kGqaVoltaVerifyKeysPerTile;
+    constexpr int Stride = D + 8, PStride = Bc + 8;
+    static_assert(T == 5 || (T == 6 && ShortSingleTile));
+    static_assert(!NarrowSingleTp4 || (T == 5 && ShortSingleTile));
+    static_assert(!Selected || (LongSingleTp4 && Masked && CacheInput::writes_cache));
+    static_assert(!ShortSingleTile || (G::QHeads == 6 && !MultiBatch && !Fp32Partial &&
+                                       OverlapValueLoads && !LongSingleTp4 && !Selected));
+    constexpr int QueryColumns = Selected ? 1 : T;
+    constexpr int Rows = QueryColumns * G::GroupSize, RowTiles = (Rows + 7) / 8;
     constexpr float Log2E = 1.4426950408889634074f;
     constexpr unsigned Mask = 0xffffffffu;
     __shared__ __align__(16) half tiles[2 * Bc * Stride];
     half* qs = tiles;
     half* ks = tiles;
     half* vs = ks + Bc * Stride;
+    const auto key_offset = [](int row, int dim) {
+        if constexpr (LongSingleTp4 || NarrowSingleTp4) {
+            // Consecutive quadpairs read different eight-row groups. Interleave
+            // those groups and use a four-half skew so each quadpair lands in
+            // different banks when loading its aligned four-element K fragment.
+            const int physical_row = (row & 7) * 4 + (row >> 3);
+            return physical_row * (D + 4) + dim;
+        } else {
+            return row * Stride + dim;
+        }
+    };
+    const auto store_key = [&](int row, int dim, int4 bits) {
+        auto* address = ks + key_offset(row, dim);
+        if constexpr (LongSingleTp4 || NarrowSingleTp4) {
+            store_vec(address, make_int2(bits.x, bits.y));
+            store_vec(address + 4, make_int2(bits.z, bits.w));
+        } else {
+            store_vec(address, bits);
+        }
+    };
     __shared__ __align__(16) half ps[RowTiles][8][PStride];
     __shared__ float alphas[RowTiles][8];
     constexpr int LongSplitPages =
@@ -45,6 +88,11 @@ __global__ __launch_bounds__(256, 2) void gqa_attention_verify5_qpn_volta_partia
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int head = blockIdx.x, split = blockIdx.y, split_count = gridDim.y;
     const int batch = MultiBatch ? blockIdx.z : 0;
+    const int selected = Selected ? selected_column[0] : 0;
+    const auto query_column = [=](int row) {
+        if constexpr (Selected) { return selected; }
+        else { return row % T; }
+    };
     const std::int64_t column = column_begin + static_cast<std::int64_t>(batch) * full_width;
     q += column * D * G::QHeads;
     positions += column;
@@ -60,12 +108,15 @@ __global__ __launch_bounds__(256, 2) void gqa_attention_verify5_qpn_volta_partia
     const auto neutral = [&] {
         for (int i = tid; i < Rows * D; i += 256) {
             const int row = i / D;
-            partial[gqa_partial_acc_index<G>(head * G::GroupSize + row / T,
-                                             i % D, row % T, split, T)] = __float2bfloat16(0.0f);
+            const auto index = gqa_partial_acc_index<G>(head * G::GroupSize + row / QueryColumns,
+                                                        i % D, row % QueryColumns, split,
+                                                        QueryColumns);
+            if constexpr (Fp32Partial) { partial[index] = 0.0f; }
+            else { partial[index] = __float2bfloat16(0.0f); }
         }
         for (int row = tid; row < Rows; row += 256) {
-            const auto index = gqa_partial_stat_index<G>(head * G::GroupSize + row / T,
-                                                         row % T, split, T);
+            const auto index = gqa_partial_stat_index<G>(head * G::GroupSize + row / QueryColumns,
+                                                         row % QueryColumns, split, QueryColumns);
             partial_m[index] = -CUDART_INF_F;
             partial_l[index] = 0.0f;
         }
@@ -84,22 +135,28 @@ __global__ __launch_bounds__(256, 2) void gqa_attention_verify5_qpn_volta_partia
     const int tiles_per_split = div_up(div_up(window, Bc), active);
     const int begin = split * tiles_per_split * Bc;
     const int end = min(window, begin + tiles_per_split * Bc);
-    if (begin >= end) { neutral(); return; }
+    if (begin >= end) {
+        if constexpr (!NarrowSingleTp4) neutral();
+        return;
+    }
     const int table_row = table_rows == nullptr ? 0 : table_rows[batch];
     const auto* table = block_tables + static_cast<std::int64_t>(table_row) * table_stride;
     const int first_page = begin >> kPagedKVPageShift;
     const int page_count = ((end - 1) >> kPagedKVPageShift) - first_page + 1;
     for (int i = tid; i < page_count; i += 256) pages[i] = table[first_page + i];
     // Stage Q, rotating each D256 row (one warp per row) so the Q side carries the same Hadamard
-    // coordinates as the (rotated) K (see hadamard_d256.cuh).
+    // coordinates as the (rotated) K (see hadamard_d256.cuh). Every specialization keeps this
+    // rotated staging: the D256 rotation is warp-collective, so the upstream register-direct
+    // Q load of the Fp32Partial/LongSingleTp4 paths is not portable here.
     for (int row = warp; row < RowTiles * 8; row += 8) {
+        const int token = query_column(row);
         float q_vals[8] = {};
-        if (row < Rows && row % T < valid_tokens) {
+        if (row < Rows && token >= 0 && token < valid_tokens) {
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int dim = lane + 32 * r;
-                q_vals[r] = __bfloat162float(q[gqa_q_index<G>(head * G::GroupSize + row / T, dim,
-                                                              row % T)]);
+                q_vals[r] = __bfloat162float(q[gqa_q_index<G>(head * G::GroupSize + row / QueryColumns,
+                                                              dim, token)]);
             }
         }
         gqa_hadamard_d256_inplace(q_vals, lane);
@@ -110,25 +167,32 @@ __global__ __launch_bounds__(256, 2) void gqa_attention_verify5_qpn_volta_partia
         }
     }
     if constexpr (CacheInput::writes_cache) {
-        // One warp owns the full D256 row (lane l holds dims l + 32*r); rotate K and V, then
-        // quantize all four 64-groups (see hadamard_d256.cuh).
-        for (int token = warp; token < valid_tokens; token += 8) {
-            const int position = positions[token];
-            if (position < begin || position >= end) continue;
-            const int page   = table[position >> kPagedKVPageShift];
-            const int offset = position & kPagedKVPageMask;
-            float k_vals[8] = {}, v_vals[8] = {};
+        // Columns are ordered. The narrow single-tile TP4 specialization only owns the tail of the
+        // window, so most of its splits carry cached keys and skip the K/V write entirely.
+        const bool writes_here =
+            !NarrowSingleTp4 ||
+            (positions[0] < end && positions[valid_tokens - 1] >= begin);
+        if (writes_here) {
+            // One warp owns the full D256 row (lane l holds dims l + 32*r); rotate K and V, then
+            // quantize all four 64-groups (see hadamard_d256.cuh).
+            for (int token = warp; token < valid_tokens; token += 8) {
+                const int position = positions[token];
+                if (position < begin || position >= end) continue;
+                const int page   = table[position >> kPagedKVPageShift];
+                const int offset = position & kPagedKVPageMask;
+                float k_vals[8] = {}, v_vals[8] = {};
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const int d = lane + 32 * r;
-                k_vals[r]   = __bfloat162float(input.k[gqa_kv_new_index<G>(head, d, token)]);
-                v_vals[r]   = __bfloat162float(input.v[gqa_kv_new_index<G>(head, d, token)]);
+                for (int r = 0; r < 8; ++r) {
+                    const int d = lane + 32 * r;
+                    k_vals[r]   = __bfloat162float(input.k[gqa_kv_new_index<G>(head, d, token)]);
+                    v_vals[r]   = __bfloat162float(input.v[gqa_kv_new_index<G>(head, d, token)]);
+                }
+                gqa_hadamard_d256_inplace(k_vals, lane);
+                gqa_hadamard_d256_inplace(v_vals, lane);
+                // Fused per-format quantize (group-64 INT8/FP8 verbatim; NVFP4 packs 2 E2M1/byte).
+                KvCodec::template quantize_row<G>(k_vals, v_vals, page, head, offset, keys, values,
+                                                  key_scales, value_scales);
             }
-            gqa_hadamard_d256_inplace(k_vals, lane);
-            gqa_hadamard_d256_inplace(v_vals, lane);
-            // Fused per-format quantize (group-64 INT8/FP8 verbatim; NVFP4 packs 2 E2M1/byte).
-            KvCodec::template quantize_row<G>(k_vals, v_vals, page, head, offset, keys, values, key_scales,
-                                     value_scales);
         }
     }
     __syncthreads();
@@ -148,142 +212,25 @@ __global__ __launch_bounds__(256, 2) void gqa_attention_verify5_qpn_volta_partia
     float accum[RowTiles][8] = {};
     float maximum_lo = -CUDART_INF_F, maximum_hi = -CUDART_INF_F;
     float denominator_lo = 0.0f, denominator_hi = 0.0f;
-    for (int tile = begin; tile < end; tile += Bc) {
-        for (int chunk = tid; chunk < Bc * (D / 16); chunk += 256) {
-            const int key = tile + chunk / (D / 16), dim = (chunk % (D / 16)) * 16;
-            const int local = key - tile;
-            if (key < end) {
-                const int page = pages[(key >> kPagedKVPageShift) - first_page];
-                const int offset = key & kPagedKVPageMask;
-                const auto kcode = KvCodec::template k_code_index<G>(page, head, dim, offset);
-                const auto vcode = KvCodec::template v_code_index<G>(page, head, dim, offset);
-                const auto kgroup = KvCodec::template k_scale_index<G>(page, head, dim, offset);
-                const auto vgroup = KvCodec::template v_scale_index<G>(page, head, dim, offset);
-                const typename KvCodec::KScale kscale = key_scales[kgroup],
-                                              vscale = value_scales[vgroup];
-                // One 16-dim chunk: g64 reads 16 code bytes (one/dim); NVFP4 reads 8 (two E2M1/byte).
-                int4 klo, khi, vlo, vhi;
-                KvCodec::k_dequant16_from(keys + kcode, kscale, klo, khi);
-                KvCodec::v_dequant16_from(values + vcode, vscale, vlo, vhi);
-                store_vec(ks + local * Stride + dim, klo);
-                store_vec(ks + local * Stride + dim + 8, khi);
-                store_vec(vs + local * Stride + dim, vlo);
-                store_vec(vs + local * Stride + dim + 8, vhi);
-            } else {
-#pragma unroll
-                for(int c=0;c<16;c+=8) {
-                    store_vec(ks+local*Stride+dim+c,make_int4(0,0,0,0));
-                    store_vec(vs+local*Stride+dim+c,make_int4(0,0,0,0));
-                }
+    if constexpr (ShortSingleTile) {
+        const auto compute_tile = [&]<bool OnlyTile>(int tile) {
+            constexpr bool only_tile = OnlyTile;
+#include "ops/kernel/gqa_attention_decode_i8_qpn_verify5_volta_tile.inc"
+            if constexpr (!OnlyTile) __syncthreads();
+        };
+        if (tiles_per_split == 1) {
+            compute_tile.template operator()<true>(begin);
+        } else {
+            for (int tile = begin; tile < end; tile += Bc) {
+                compute_tile.template operator()<false>(tile);
             }
         }
-        __syncthreads();
-        // TP4 streams one KV head per rank. Fetch the next tile while the
-        // current tile's QK/softmax/PV runs, without another register buffer.
-        if constexpr (G::QHeads == 6) {
-            if (tid < 64) {
-                const int next_key = tile + Bc + tid / 2;
-                if (next_key < end) {
-                    const int page = pages[(next_key >> kPagedKVPageShift) - first_page];
-                    const auto kcode = KvCodec::template k_code_index<G>(
-                        page, head, (tid & 1) * 128, next_key & kPagedKVPageMask);
-                    const auto vcode = KvCodec::template v_code_index<G>(
-                        page, head, (tid & 1) * 128, next_key & kPagedKVPageMask);
-                    asm volatile("prefetch.global.L2 [%0];" : : "l"(keys + kcode));
-                    asm volatile("prefetch.global.L2 [%0];" : : "l"(values + vcode));
-                }
-            }
+    } else {
+        constexpr bool only_tile = false;
+        for (int tile = begin; tile < end; tile += Bc) {
+#include "ops/kernel/gqa_attention_decode_i8_qpn_verify5_volta_tile.inc"
+            __syncthreads();
         }
-        if (warp < RowTiles) {
-            float dot[Bc / 32][8] = {};
-#pragma unroll
-            for (int dim = 0; dim < D; dim += 4) {
-                const auto local_q = q_registers[dim / 16];
-                // Bits 0,1,4 select the row; bits 2,3 select its owning quadpair.
-                const int owner = (lane & 19) | (((dim / 4) & 3) << 2);
-                const auto a = make_uint2(__shfl_sync(Mask, local_q.x, owner),
-                                          __shfl_sync(Mask, local_q.y, owner));
-#pragma unroll
-                for (int block = 0; block < Bc / 32; ++block) {
-                    const auto b = *reinterpret_cast<const uint2*>(
-                        ks + (block * 32 + qp * 8 + r) * Stride + dim);
-                    volta_mma_qp_n(dot[block], a.x, a.y, b.x, b.y);
-                }
-            }
-            const int row_lo = warp * 8 + ((lane & 16) ? 4 : 0) + (lane & 1);
-            const int row_hi = row_lo + 2;
-            const int pos_lo = row_lo < Rows && row_lo % T < valid_tokens
-                ? positions[row_lo % T] : -1;
-            const int pos_hi = row_hi < Rows && row_hi % T < valid_tokens
-                ? positions[row_hi % T] : -1;
-            float bm_lo = -CUDART_INF_F, bm_hi = -CUDART_INF_F;
-#pragma unroll
-            for (int block = 0; block < Bc / 32; ++block) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int col = block * 32 + qp * 8 + (i & 1) +
-                                    (((lane >> 1) & 1) << 1) + ((i >> 2) << 2);
-                    const int limit = (i & 2) ? pos_hi : pos_lo;
-                    dot[block][i] = tile + col < end && tile + col <= limit
-                        ? dot[block][i] * scale : -CUDART_INF_F;
-                    if (i & 2) bm_hi = fmaxf(bm_hi, dot[block][i]);
-                    else bm_lo = fmaxf(bm_lo, dot[block][i]);
-                }
-            }
-#pragma unroll
-            for (int offset = 2; offset <= 8; offset *= 2) {
-                bm_lo = fmaxf(bm_lo, __shfl_xor_sync(Mask, bm_lo, offset));
-                bm_hi = fmaxf(bm_hi, __shfl_xor_sync(Mask, bm_hi, offset));
-            }
-            const float next_lo = fmaxf(maximum_lo, bm_lo), next_hi = fmaxf(maximum_hi, bm_hi);
-            const float alpha_lo = maximum_lo == -CUDART_INF_F ? 0.0f
-                : exp2_approx((maximum_lo - next_lo) * Log2E);
-            const float alpha_hi = maximum_hi == -CUDART_INF_F ? 0.0f
-                : exp2_approx((maximum_hi - next_hi) * Log2E);
-            float sum_lo = 0.0f, sum_hi = 0.0f;
-#pragma unroll
-            for (int block = 0; block < Bc / 32; ++block) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-                    const int col = block * 32 + qp * 8 + (i & 1) +
-                                    (((lane >> 1) & 1) << 1) + ((i >> 2) << 2);
-                    const float maximum = (i & 2) ? next_hi : next_lo;
-                    const float p = dot[block][i] > -CUDART_INF_F
-                        ? exp2_approx((dot[block][i] - maximum) * Log2E) : 0.0f;
-                    ps[warp][row][col] = __float2half(p);
-                    if (i & 2) sum_hi += p; else sum_lo += p;
-                }
-            }
-#pragma unroll
-            for (int offset = 2; offset <= 8; offset *= 2) {
-                sum_lo += __shfl_xor_sync(Mask, sum_lo, offset);
-                sum_hi += __shfl_xor_sync(Mask, sum_hi, offset);
-            }
-            denominator_lo = denominator_lo * alpha_lo + sum_lo;
-            denominator_hi = denominator_hi * alpha_hi + sum_hi;
-            maximum_lo = next_lo; maximum_hi = next_hi;
-            if (qp == 0) alphas[warp][r] = (lane & 2) ? alpha_hi : alpha_lo;
-        }
-        __syncthreads();
-#pragma unroll
-        for (int group = 0; group < RowTiles; ++group) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-                accum[group][i] *= alphas[group][row];
-            }
-            const int dim = warp * 32 + qp * 8 + r;
-#pragma unroll
-            for (int key = 0; key < Bc; key += 4) {
-                const auto a = *reinterpret_cast<const uint2*>(&ps[group][r][key]);
-                const half2 b0 = __halves2half2(vs[key * Stride + dim], vs[(key + 1) * Stride + dim]);
-                const half2 b1 = __halves2half2(vs[(key + 2) * Stride + dim], vs[(key + 3) * Stride + dim]);
-                volta_mma_qp_n(accum[group], a.x, a.y, *reinterpret_cast<const unsigned*>(&b0),
-                              *reinterpret_cast<const unsigned*>(&b1));
-            }
-        }
-        __syncthreads();
     }
 #pragma unroll
     for (int group = 0; group < RowTiles; ++group) {
@@ -292,16 +239,18 @@ __global__ __launch_bounds__(256, 2) void gqa_attention_verify5_qpn_volta_partia
             const int row = group * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
             const int dim = warp * 32 + qp * 8 + (i & 1) + (((lane >> 1) & 1) << 1) + ((i >> 2) << 2);
             if (row < Rows) {
-                partial[gqa_partial_acc_index<G>(head * G::GroupSize + row / T,
-                                                 dim, row % T, split, T)] =
-                    __float2bfloat16(accum[group][i]);
+                const auto index = gqa_partial_acc_index<G>(head * G::GroupSize + row / QueryColumns,
+                                                            dim, row % QueryColumns, split,
+                                                            QueryColumns);
+                if constexpr (Fp32Partial) { partial[index] = accum[group][i]; }
+                else { partial[index] = __float2bfloat16(accum[group][i]); }
             }
         }
     }
     if (warp < RowTiles && qp == 0 && warp * 8 + r < Rows) {
         const int row = warp * 8 + r;
-        const auto index = gqa_partial_stat_index<G>(head * G::GroupSize + row / T,
-                                                     row % T, split, T);
+        const auto index = gqa_partial_stat_index<G>(head * G::GroupSize + row / QueryColumns,
+                                                     row % QueryColumns, split, QueryColumns);
         partial_m[index] = (lane & 2) ? maximum_hi : maximum_lo;
         partial_l[index] = (lane & 2) ? denominator_hi : denominator_lo;
     }

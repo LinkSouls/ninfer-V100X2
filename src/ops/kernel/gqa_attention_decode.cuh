@@ -159,6 +159,9 @@ __device__ __forceinline__ int gqa_small_t_default_splits(int window) {
 }
 
 inline constexpr int kGqaVoltaLongKeysPerSplit = 1072;
+// The 32-key tile of the QPN verify5 family (its Bc). The single-tile TP4 specializations and the
+// TP4 long merge both partition from this constant, so it lives here with the split policy.
+inline constexpr int kGqaVoltaVerifyKeysPerTile = 32;
 
 template <typename Geometry>
 __host__ __device__ inline constexpr int gqa_volta_long_i8_splits(int window, int tokens,
@@ -257,13 +260,19 @@ __device__ __forceinline__ void gqa_small_t_tc_row_to_qt(int row, int tokens, in
 }
 
 template <typename Geometry, int DChunk, bool Int8, bool MultiBatch, bool Masked, bool Offset,
-          int SplitTile = 256 / DChunk, bool DirectNumerator = false, bool Fp32Partial = false>
+          int SplitTile = 256 / DChunk, bool DirectNumerator = false, bool Fp32Partial = false,
+          bool ApplyGate = false, bool Selected = false>
 __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kernel(
     const GqaPartial<Fp32Partial>* partial_acc, const float* partial_m, const float* partial_l,
     const std::int32_t* positions, const std::int32_t* valid_columns, std::int32_t tokens,
     std::int32_t full_width, std::int32_t column_begin, std::int32_t batch_size,
-    std::int32_t split_count, __nv_bfloat16* out, bool volta_long_attention = false) {
+    std::int32_t split_count, __nv_bfloat16* out, bool volta_long_attention = false,
+    const __nv_bfloat16* gate = nullptr, const std::int32_t* selected_column = nullptr) {
     static_assert(DChunk > 0 && DChunk <= kGqaHeadDim);
+    // Selected compacts the partial tile to one query; it is a TP4 single-request masked route.
+    // The local D256 formats apply the gate in the inverse-rotation epilogue (un-rotated space),
+    // so Selected does not require ApplyGate here (unlike the non-rotated upstream coupling).
+    static_assert(!Selected || (!MultiBatch && !Offset && Masked));
 
     const int q_head      = static_cast<int>(blockIdx.x);
     const int d_start     = static_cast<int>(blockIdx.y) * DChunk;
@@ -275,6 +284,22 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
         token = flat_column - batch * tokens;
     }
     const int tid = threadIdx.x;
+    if constexpr (Selected) {
+        const int selected = selected_column[0];
+        // Unselected columns of the public output are defined as zero. The
+        // selected numerator and statistics occupy a compact one-query tile.
+        if (tid < DChunk) {
+            for (int i = 0; i < tokens; ++i) {
+                if (i != selected || selected >= valid_columns[0]) {
+                    out[gqa_q_index<Geometry>(q_head, d_start + tid, i)] = __float2bfloat16(0.0F);
+                }
+            }
+        }
+        if (selected < 0 || selected >= tokens || selected >= valid_columns[0]) return;
+        token = selected;
+    }
+    const int partial_token = Selected ? 0 : token;
+    const int partial_width = Selected ? 1 : tokens;
     if (q_head >= Geometry::QHeads || token >= tokens) { return; }
     if constexpr (MultiBatch) {
         if (batch >= batch_size) { return; }
@@ -302,6 +327,56 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
         gqa_small_t_active_splits<Geometry, Int8>(window, split_count, tokens,
                                                  volta_long_attention, batch_size);
 
+    if constexpr (DirectNumerator && Fp32Partial && DChunk == kGqaHeadDim) {
+        if (active_split_count <= 32) {
+            __shared__ float split_weight[32];
+            __shared__ float denominator;
+            if (tid < 32) {
+                const auto stat = gqa_partial_stat_index<Geometry>(q_head, partial_token, tid,
+                                                                   partial_width);
+                const float maximum = tid < active_split_count ? partial_m[stat] : -CUDART_INF_F;
+                float head_maximum = maximum;
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    const float peer = __shfl_down_sync(0xffffffffU, head_maximum, offset);
+                    if (tid < offset) head_maximum = fmaxf(head_maximum, peer);
+                }
+                head_maximum = __shfl_sync(0xffffffffU, head_maximum, 0);
+                const float length = tid < active_split_count ? partial_l[stat] : 0.0f;
+                const float weight = length > 0.0f ? expf(maximum - head_maximum) : -1.0f;
+                split_weight[tid] = weight;
+                float sum = length > 0.0f ? length * weight : 0.0f;
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    const float peer = __shfl_down_sync(0xffffffffU, sum, offset);
+                    if (tid < offset) sum += peer;
+                }
+                if (tid == 0) denominator = sum;
+            }
+            __syncthreads();
+            bool valid = true;
+            if constexpr (Masked) {
+                const int column = Offset ? token + column_begin : token;
+                valid = column < valid_columns[batch];
+            }
+            float value = 0.0f;
+            if (valid && denominator > 0.0f) {
+                float numerator = 0.0f;
+                for (int split = 0; split < active_split_count; ++split) {
+                    const float weight = split_weight[split];
+                    if (weight >= 0.0f) {
+                        const auto index = gqa_partial_acc_index<Geometry>(
+                            q_head, tid, partial_token, split, partial_width);
+                        numerator += partial_acc[index] * weight;
+                    }
+                }
+                value = numerator / denominator;
+            }
+            out[gqa_q_index<Geometry>(q_head, tid, output_column)] = __float2bfloat16(value);
+            return;
+        }
+    }
+
     __shared__ float reduce[256];
     __shared__ float weights[Geometry::DecodeSplits];
     __shared__ float values[SplitTile * DChunk];
@@ -309,7 +384,8 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
     float local_m = -CUDART_INF_F;
     for (int split = tid; split < active_split_count; split += blockDim.x) {
         local_m = fmaxf(local_m,
-                        partial_m[gqa_partial_stat_index<Geometry>(q_head, token, split, tokens)]);
+                        partial_m[gqa_partial_stat_index<Geometry>(q_head, partial_token, split,
+                                                                   partial_width)]);
     }
     reduce[tid] = local_m;
     __syncthreads();
@@ -345,11 +421,12 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
     float local_l = 0.0f;
     for (int split = tid; split < active_split_count; split += blockDim.x) {
         const float tile_l =
-            partial_l[gqa_partial_stat_index<Geometry>(q_head, token, split, tokens)];
+            partial_l[gqa_partial_stat_index<Geometry>(q_head, partial_token, split, partial_width)];
         float weight = -1.0f;
         if (tile_l > 0.0f) {
             weight = expf(
-                partial_m[gqa_partial_stat_index<Geometry>(q_head, token, split, tokens)] - head_m);
+                partial_m[gqa_partial_stat_index<Geometry>(q_head, partial_token, split,
+                                                           partial_width)] - head_m);
             local_l += tile_l * weight;
         }
         weights[split] = weight;
@@ -397,7 +474,7 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
                         weight[item] = split < active_split_count ? weights[split] : -1.0f;
                         prefetched[item] = weight[item] >= 0.0f
                             ? gqa_partial_value(partial_acc[gqa_partial_acc_index<Geometry>(
-                                  q_head, d, token, split, tokens)])
+                                  q_head, d, partial_token, split, partial_width)])
                             : 0.0f;
                     }
 #pragma unroll
@@ -416,7 +493,7 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
                     float value = 0.0f;
                     if (split < active_split_count && weights[split] >= 0.0f) {
                         value = gqa_partial_value(partial_acc[gqa_partial_acc_index<Geometry>(
-                            q_head, source_d, token, split, tokens)]);
+                            q_head, source_d, partial_token, split, partial_width)]);
                     }
                     values[item] = value;
                 }
@@ -441,8 +518,17 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
         if constexpr (Offset) { absolute_column += column_begin; }
         valid = absolute_column < valid_columns[batch];
     }
+    const auto index = gqa_q_index<Geometry>(q_head, d, output_column);
     const float value = (valid && head_l > 0.0f) ? numerator / head_l : 0.0f;
-    out[gqa_q_index<Geometry>(q_head, d, output_column)] = __float2bfloat16(value);
+    auto represented = __float2bfloat16_rn(value);
+    if constexpr (ApplyGate) {
+        static_assert(Int8 && !Fp32Partial);
+        if (valid) {
+            represented = __float2bfloat16_rn(
+                __bfloat162float(represented) * sigmoid(__bfloat162float(gate[index])));
+        }
+    }
+    out[index] = represented;
 }
 
 // One-time output-side undo of the INT8 KV value rotation. The INT8 partial + reduce kernels work
@@ -453,11 +539,18 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
 // transform on the final output tensor -- not a KV quantize/dequant kernel, so it does not touch
 // the halved-bandwidth fusion the design protects. A warp reads the full D256 row, applies the
 // same (self-inverse) Hadamard transform, and writes it back.
-template <typename Geometry, bool MultiBatch, bool Masked, bool Offset>
+//
+// ApplyGate fuses the gated-attention sigmoid gate into this epilogue. The D256 contract fixes the
+// gate in UN-ROTATED output coordinates, so it can only be applied here, after the inverse
+// rotation: the represented formula is attention -> BF16 -> * sigmoid(gate) -> BF16, and this
+// kernel reproduces that exact rounding boundary (the attention row is rounded to BF16 by the
+// store below the Hadamard, then the gated product is rounded to BF16 once). For the D256
+// formats this replaces the separate elementwise sigmoid-mul overwrite of the whole output.
+template <typename Geometry, bool MultiBatch, bool Masked, bool Offset, bool ApplyGate = false>
 __launch_bounds__(256) __global__ void gqa_attention_small_t_inverse_rotate_kernel(
     const std::int32_t* positions, const std::int32_t* valid_columns, std::int32_t tokens,
     std::int32_t full_width, std::int32_t column_begin, std::int32_t batch_size,
-    __nv_bfloat16* out) {
+    __nv_bfloat16* out, const __nv_bfloat16* gate = nullptr) {
     const int q_head      = static_cast<int>(blockIdx.x);
     const int flat_column = static_cast<int>(blockIdx.y);
     int batch             = 0;
@@ -502,7 +595,17 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_inverse_rotate_kern
         for (int r = 0; r < 8; ++r) { row_s[lane + 32 * r] = values[r]; }
     }
     __syncthreads();
-    out[gqa_q_index<Geometry>(q_head, tid, output_column)] = __float2bfloat16(row_s[tid]);
+    if constexpr (ApplyGate) {
+        // attention -> BF16 -> * sigmoid(gate) -> BF16: the represented formula's exact boundary,
+        // bit-identical to the standalone sigmoid_mul elementwise op it replaces.
+        const auto attention = __float2bfloat16(row_s[tid]);
+        out[gqa_q_index<Geometry>(q_head, tid, output_column)] =
+            __float2bfloat16_rn(__bfloat162float(attention) *
+                                sigmoid(__bfloat162float(
+                                    gate[gqa_q_index<Geometry>(q_head, tid, output_column)])));
+    } else {
+        out[gqa_q_index<Geometry>(q_head, tid, output_column)] = __float2bfloat16(row_s[tid]);
+    }
 }
 
 } // namespace ninfer::ops

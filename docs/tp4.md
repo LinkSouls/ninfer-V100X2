@@ -4,6 +4,57 @@ The four-card results below belong to a separate NVLink host. Local V100X2 contr
 explicitly. QUASAR and the older official NVFP4/native FP8 measurements use different artifacts
 and draft windows; keep their results separate.
 
+## GQA TP4 verify5 decode specializations on the codec-generic kernel: ported, pending four-card qualification (2026-12-02)
+
+The post-v0.3.0-merge GQA decode kernel family is the local `KvCodec`-generic kernel
+(serving INT8/FP8/NVFP4/K8V4 with Hadamard D256 rotation). The merge left the TP4 gated
+attention on the "local kernel + standalone `sigmoid_mul`" fallback, so the four-card
+extension's admitted TP4 cells (Text/MTP4, long-attention, Vision) lost the
+upstream-qualified verify5 micro-specializations (occupancy, FP32-partial, value-load
+overlap, W5/W6, long-single-tp4) and the fused-gate reduction. This change ports that
+specialization set onto the codec-generic kernel (KV fixed INT8-G64, `KvCodec=KvI8G64`;
+code/scale access stays on the `KvCodec` policy — no upstream bare `int8_t*` path), fuses the
+sigmoid gate into the reduction/inverse-rotation epilogue (the D256 reduce kernel stays
+`ApplyGate=false`; the gate applies in un-rotated coordinates), and routes the `QHeads==6` TP4
+geometry through a new instantiation tree in the QPN launcher. The previously-orphaned
+`gqa_attention_decode_i8_qpn_verify5_volta_tile.inc` and
+`gqa_attention_decode_i8_tp4_long_reduce.cuh` are now referenced. **The TP2 path
+(`QHeads==12`) is unchanged.**
+
+Evidence recorded so far (this cell is **ported, pending four-card whole-model
+qualification**, the same state the two Vision cells above ship in):
+
+- **T0 (static, zero GPU)**: `assert-static.sh` confirms the new TP4 verify5 launch helpers
+  (`gqa_qpn_volta_issue_kernel` / `gqa_qpn_volta_issue5_kernel`), the `QHeads==6`
+  instantiation tree, the fused-gate long-reduce kernel, and the `tile.inc` /
+  `tp4_long_reduce` references are all wired into real call sites, and the TP2 path symbols
+  are unchanged (no empty variant).
+- **T1 (operator-level, independent FP64 oracle)**: `tests/ops/test_gqa_attention.cpp`
+  `run_batch_cases` adds five TP4 (6|1) INT8-G64 cases — 601 narrow single-tile (B1 W5,
+  visible 2051 ≤ 4096, masked, long, fused-gate), 602 short-single-tile (B1 W5, visible 8195
+  ≤ 16390), 603 long-single-tp4 (B1 W5, visible 70004 > 65536), 604 FP32-partial MultiBatch
+  (B4 W5, visible 8196), 605 W6 short-single-tile (B1 W6, visible 4091 ≤ 4096) — each passing
+  the `ideal_attention` FP64 oracle under `attention_criterion` (non-bit-exact), with cache
+  code/scale read-back max delta 0 and the fused gate bit-identical to the standalone
+  `sigmoid_mul` bridge. The selected-column route is checked to leave only the chosen column
+  non-zero (all licensed K/V appended), and the non-TP4 masked W5 long INT8 geometry is
+  rejected with `std::invalid_argument`.
+- **T2 (2-card token-identical, no side effect)**: the post-port `ninfer-serve` and the
+  pre-port merge-era baseline produce **token-for-token identical** 2-card TP2 single-request
+  output (3 greedy prompts, INT8 KV: content, finish_reason and usage all match), confirming
+  the new specializations are `QHeads==6`-gated and never execute on the 2-card product.
+
+**Four-card whole-model qualification (PENDING — the acceptance gate for this cell).** To
+close: deploy the baseline and post-port `ninfer-serve` to the four-card NVLink host (`s1`,
+192.168.2.200), stop the production `ninfer-tp4.service` (a user systemd unit; the four cards
+hold ~14.2 GB each while it runs), drain the cards, and run the interleaved A/B across the
+three admitted cells — Text/MTP4, `--volta-long-attention`, and Vision (GPU/CPU tower) —
+asserting each admitted cell's committed tok/s and prompt/counter gates do not regress. This
+is deferred (2026-12-02) because it requires stopping the host's live production TP4 service;
+it is recorded here as pending, matching the Vision cells' "admitted, pending four-card
+qualification" status. The operator-level (T1) results qualify the individual specializations;
+they do not substitute for the four-card whole-model gate.
+
 ## QUASAR TP4 Vision (GPU tower): four-card admission qualification (2026-11-24)
 
 TP4 + Vision (GPU-resident tower on the primary rank) and its combination with the fast-decode
